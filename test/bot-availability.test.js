@@ -28,7 +28,7 @@ test('only owners can request diagnostic data, including during a database outag
     const context = {
         bot: { command: (name, fn) => { assert.equal(name, 'botstatus'); handler = fn; } },
         ownerIdList: () => ['1'], updateGuard: { stats: () => ({ active: 1, queued: 0, dropped: 5 }) },
-        botRunner: { isHealthy: () => false, lastFailure: () => ({ code: '409', at: 1000 }) },
+        panelStatus: 'aktif', botRunner: { isHealthy: () => false, lastFailure: () => ({ code: '409', at: 1000 }) },
         agpReady: false, mongoose: { connection: { readyState: 0 } },
         process: { env: { RENDER_GIT_COMMIT: 'abcdef0123456' }, memoryUsage: () => ({ rss: 104857600 }), uptime: () => 42 },
     };
@@ -63,4 +63,53 @@ test('public product menus request stock counts instead of full credential array
         assert.equal(variant.stock, undefined); assert.equal(variant.reserved_stock, undefined);
         assert.equal(variant.stockCount.$size.$ifNull[0], '$$v.stock');
     }
+});
+
+test('concurrent menu opens share one statistics refresh and recover after a database error', async () => {
+    let calls = 0, now = 0;
+    const context = { Date: { now: () => now },
+        User: { countDocuments: () => ({ hint: () => 4 }) },
+        Order: { aggregate: async () => {
+            if (++calls === 1) throw Error('offline');
+            return [{ total: 8 }];
+        } } };
+    vm.runInNewContext(source.slice(source.indexOf('let statsRequest;'), source.indexOf('async function generateStartMessage')), context);
+    await assert.rejects(context.getMenuStats(), /offline/);
+    const [a, b] = await Promise.all([context.getMenuStats(), context.getMenuStats()]);
+    assert.equal(a, b); assert.equal(a.totalUsers, 4); assert.equal(a.productsSoldCount, 8);
+    await context.getMenuStats(); assert.equal(calls, 2);
+    now = 30000; await context.getMenuStats(); assert.equal(calls, 3);
+});
+
+test('panel diagnostics distinguish missing settings and never log secret values', () => {
+    const config = source.slice(source.indexOf('const ADMIN_USERNAME ='), source.indexOf('function safeEqual'));
+    for (const [username, password, expected] of [
+        ['me', 'test-pass-long', 'aktif'], ['  ', 'test-pass-long', 'ADMIN_USERNAME kosong'],
+        ['me', '', 'ADMIN_PASSWORD kosong'], ['me', 'short', 'kurang dari 12'],
+    ]) {
+        const logs = [];
+        const status = vm.runInNewContext(config + 'panelStatus', {
+            process: { env: { ADMIN_USERNAME: username, ADMIN_PASSWORD: password } },
+            console: { warn: msg => logs.push(msg) },
+        });
+        assert.ok(status.includes(expected));
+        if (password) assert.ok(!logs.join('').includes(password));
+    }
+});
+
+test('a returning private user re-enters broadcast without replacing their account', async () => {
+    const writes = [];
+    const context = { User: { findOneAndUpdate: (filter, update) => {
+        writes.push({ filter, update });
+        return { lean: async () => ({ id: '42', balance: 3500 }) };
+    } } };
+    const start = source.indexOf('async function ensureUser(');
+    vm.runInNewContext(source.slice(start, source.indexOf('bot.use(', start)), context);
+    const from = { id: 42, username: 'buyer' };
+    assert.equal((await context.ensureUser(from, true)).balance, 3500);
+    await context.ensureUser(from, false);
+    assert.equal(writes[0].filter.id, '42');
+    assert.equal(writes[0].update.$unset.broadcastInactive, 1);
+    assert.equal(writes[0].update.$set.balance, undefined);
+    assert.equal(writes[1].update.$unset, undefined);
 });

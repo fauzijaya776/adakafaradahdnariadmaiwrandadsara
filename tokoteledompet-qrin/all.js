@@ -210,16 +210,18 @@ app.use(bodyParser.urlencoded({ extended: true }));
 // verify: simpan body mentah untuk validasi tanda tangan webhook QRIN (HMAC atas raw body).
 app.use(bodyParser.json({ verify: (req, res, buf) => { req.rawBody = buf; } }));
 app.use(session({
-    secret: 'telegram-bot-admin-secret-key-super-aman',
+    secret: process.env.SESSION_SECRET || require('node:crypto').randomBytes(32).toString('hex'),
     resave: false,
     saveUninitialized: true,
     cookie: { maxAge: 60 * 60 * 1000 }
 }));
 
-const ADMIN_USERNAME = 'gen';
-const ADMIN_PASSWORD = 'gen';
+const ADMIN_USERNAME = (process.env.ADMIN_USERNAME || '').trim();
+const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || '';
+const panelEnabled = Boolean(ADMIN_USERNAME && ADMIN_PASSWORD.length >= 12);
 
 const authMiddleware = (req, res, next) => {
+    if (!panelEnabled) return res.status(503).send('Panel admin belum dikonfigurasi.');
     if (req.session.loggedin) {
         res.locals.user = req.session.user;
         next();
@@ -232,6 +234,7 @@ const authMiddleware = (req, res, next) => {
 app.get('/login', (req, res) => res.render('login', { error: req.query.error, success: req.query.success, locals: {} }));
 
 app.post('/login', (req, res) => {
+    if (!panelEnabled) return res.status(503).send('Panel admin belum dikonfigurasi.');
     const { username, password } = req.body;
     if (username === ADMIN_USERNAME && password === ADMIN_PASSWORD) {
         req.session.loggedin = true;

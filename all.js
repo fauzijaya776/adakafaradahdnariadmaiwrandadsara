@@ -35,6 +35,7 @@ const docheck = require('./docheck');
 // Testimoni otomatis: struk bergambar diposting ke channel setiap order lunas & akun terkirim.
 // Channel default @FZISTORE; ganti lewat env TESTI_CHANNEL, atau matikan dengan TESTI_CHANNEL=off.
 // Butuh: npm install @napi-rs/canvas  (tanpa itu testimoni tetap diposting sebagai teks).
+const sendBroadcast = require('./broadcast');
 const createTestimoni = require('./testimoni');
 const testimoni = createTestimoni({
     channel: process.env.TESTI_CHANNEL !== undefined ? process.env.TESTI_CHANNEL : '@FZISTORE',
@@ -150,7 +151,7 @@ bot.command('botstatus', async ctx => {
     if (!ownerIdList().includes(String(ctx.from.id))) return;
     const stats = updateGuard.stats();
     const failure = botRunner.lastFailure();
-    await ctx.reply(`Status bot\nCommit: ${String(process.env.RENDER_GIT_COMMIT || 'lokal').slice(0, 7)}\nTelegram (${botRunner.mode || 'polling'}): ${botRunner.isHealthy() ? 'aktif' : 'memulihkan koneksi'}\nError koneksi terakhir: ${failure ? `${failure.code} (${new Date(failure.at).toISOString()})` : '-'}\nDatabase: ${mongoose.connection.readyState === 1 ? 'terhubung' : 'belum terhubung'}\nPembayaran siap: ${agpReady}\nRAM RSS: ${Math.round(process.memoryUsage().rss / 1048576)} MB\nPekerjaan aktif: ${stats.active}\nAntrean: ${stats.queued}\nUpdate dibatasi sejak restart: ${stats.dropped}\nUptime: ${Math.floor(process.uptime())} detik`);
+    await ctx.reply(`Status bot\nCommit: ${String(process.env.RENDER_GIT_COMMIT || 'lokal').slice(0, 7)}\nPanel web: ${panelStatus}\nTelegram (${botRunner.mode || 'polling'}): ${botRunner.isHealthy() ? 'aktif' : 'memulihkan koneksi'}\nError koneksi terakhir: ${failure ? `${failure.code} (${new Date(failure.at).toISOString()})` : '-'}\nDatabase: ${mongoose.connection.readyState === 1 ? 'terhubung' : 'belum terhubung'}\nPembayaran siap: ${agpReady}\nRAM RSS: ${Math.round(process.memoryUsage().rss / 1048576)} MB\nPekerjaan aktif: ${stats.active}\nAntrean: ${stats.queued}\nUpdate dibatasi sejak restart: ${stats.dropped}\nUptime: ${Math.floor(process.uptime())} detik`);
 });
 bot.use(async (ctx, next) => {
     if (agpReady && mongoose.connection.readyState === 1) return next();
@@ -623,10 +624,14 @@ app.use(session({
 // Login panel web diambil dari env (Render -> Environment):
 //   ADMIN_USERNAME=...   ADMIN_PASSWORD=...
 // Panel tidak menerima login bila konfigurasi admin belum aman.
-const ADMIN_USERNAME = process.env.ADMIN_USERNAME || '';
+const ADMIN_USERNAME = (process.env.ADMIN_USERNAME || '').trim();
 const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || '';
-const ADMIN_DEFAULT_LOGIN = !ADMIN_USERNAME || ADMIN_PASSWORD.length < 12;
-if (ADMIN_DEFAULT_LOGIN) console.warn('[PANEL] Login dinonaktifkan: isi ADMIN_USERNAME dan ADMIN_PASSWORD minimal 12 karakter.');
+const panelIssues = [];
+if (!ADMIN_USERNAME) panelIssues.push('ADMIN_USERNAME kosong');
+if (!ADMIN_PASSWORD) panelIssues.push('ADMIN_PASSWORD kosong');
+else if (ADMIN_PASSWORD.length < 12) panelIssues.push('ADMIN_PASSWORD kurang dari 12 karakter');
+const panelStatus = panelIssues.length ? 'dinonaktifkan (' + panelIssues.join(', ') + ')' : 'aktif';
+if (panelIssues.length) console.warn('[PANEL] Login ' + panelStatus);
 
 function safeEqual(a, b) {
     const crypto = require('crypto');
@@ -645,7 +650,7 @@ function clientIp(req) {
 }
 
 const authMiddleware = (req, res, next) => {
-    if (ADMIN_DEFAULT_LOGIN) return res.status(503).send('Panel admin belum dikonfigurasi.');
+    if (panelIssues.length) return res.status(503).send('Panel admin belum dikonfigurasi.');
     if (req.session.loggedin) {
         res.locals.user = req.session.user;
         next();
@@ -658,7 +663,7 @@ const authMiddleware = (req, res, next) => {
 app.get('/login', (req, res) => res.render('login', { error: req.query.error, success: req.query.success, locals: {} }));
 
 app.post('/login', (req, res) => {
-    if (ADMIN_DEFAULT_LOGIN) return res.status(503).send('Panel admin belum dikonfigurasi.');
+    if (panelIssues.length) return res.status(503).send('Panel admin belum dikonfigurasi.');
     const ip = clientIp(req);
     const now = Date.now();
     const rec = loginFails.get(ip);
@@ -889,31 +894,21 @@ app.post('/broadcast/send', authMiddleware, upload.single('image_file'), async (
     // Stok / Riwayat) di bawah pesan promo, sama seperti /start.
     const buttonExtra = include_buttons ? { reply_markup: getPromoInlineKeyboard().reply_markup } : {};
     try {
-        const users = await User.find({}, 'id');
-        const userIds = users.map(user => user.id);
-        let successCount = 0;
-        let failCount = 0;
-        for (const userId of userIds) {
-            try {
-                if (broadcast_type === 'text_only') {
-                    await bot.telegram.sendMessage(userId, content, { parse_mode: 'Markdown', ...buttonExtra });
-                } else if (broadcast_type === 'image_with_text') {
-                    let imageToSend = (image_source === 'url') ? image_url : { source: path.join(__dirname, 'public', 'uploads', req.file.filename) };
-                    await bot.telegram.sendPhoto(userId, imageToSend, { caption: content, parse_mode: 'Markdown', ...buttonExtra });
-                }
-                successCount++;
-            } catch (e) {
-                console.error(`Failed to send broadcast to ${userId}:`, e.message);
-                failCount++;
-            }
+        if (!['text_only', 'image_with_text'].includes(broadcast_type) ||
+            (broadcast_type === 'image_with_text' && !(image_source === 'url' ? image_url : req.file))) {
+            return res.redirect('/broadcast?error=Jenis broadcast atau gambar belum sesuai.');
         }
-        if (req.file) {
-            await fs.unlink(req.file.path);
-        }
-        res.redirect(`/broadcast?success=Broadcast sent to ${successCount} users. Failed for ${failCount} users.`);
+        const { successCount, failCount, inactiveCount } = await sendBroadcast(User, id => {
+            if (broadcast_type === 'text_only') return bot.telegram.sendMessage(id, content, { parse_mode: 'Markdown', ...buttonExtra });
+            const image = image_source === 'url' ? image_url : { source: req.file.path };
+            return bot.telegram.sendPhoto(id, image, { caption: content, parse_mode: 'Markdown', ...buttonExtra });
+        });
+        res.redirect(`/broadcast?success=Terkirim: ${successCount}. Gagal: ${failCount}. Penerima dinonaktifkan: ${inactiveCount}.`);
     } catch (error) {
-        console.error('Broadcast error:', error);
-        res.redirect(`/broadcast?error=An error occurred during broadcast.`);
+        console.error('Broadcast error:', error.message);
+        res.redirect('/broadcast?error=Broadcast terhenti sebelum selesai.');
+    } finally {
+        if (req.file) await fs.unlink(req.file.path).catch(err => console.warn('Broadcast upload cleanup:', err.code));
     }
 });
 
@@ -1202,7 +1197,7 @@ function escapeMd(text) {
 // FIX BUG UTAMA: customer baru bisa belum punya dokumen di DB (upsert gagal,
 // race saat /start ditekan cepat 2x, atau error transient). Fungsi ini
 // idempotent dan aman terhadap duplicate key (E11000).
-async function ensureUser(from) {
+async function ensureUser(from, privateMessage = false) {
     const userId = from.id.toString();
     const username = from.username || 'N/A';
     try {
@@ -1210,6 +1205,7 @@ async function ensureUser(from) {
             { id: userId },
             {
                 $set: { username },
+                ...(privateMessage ? { $unset: { broadcastInactive: 1 } } : {}),
                 $setOnInsert: { balance: 0, totalSpent: 0 }
             },
             // setDefaultsOnInsert sengaja DIMATIKAN: nilai awal sudah ditulis
@@ -1242,7 +1238,7 @@ bot.use(async (ctx, next) => {
     //console.log(JSON.stringify(ctx.update, null, 2));
     if (ctx.from && !ctx.from.is_bot) {
         try {
-            ctx.state.user = await ensureUser(ctx.from);
+            ctx.state.user = await ensureUser(ctx.from, ctx.chat?.type === 'private' && Boolean(ctx.message));
         } catch (error) {
             console.error("Error in user middleware:", error);
         }
@@ -1259,18 +1255,36 @@ async function findProductAndVariant(productId, variantSlug) {
     return { product, variant };
 }
 
+// Share a refresh across simultaneous requests to open the main menu.
+let statsRequest;
+let statsValidUntil = 0;
+function getMenuStats() {
+    if (!statsRequest || Date.now() >= statsValidUntil) {
+        statsValidUntil = Infinity;
+        statsRequest = Promise.all([
+            User.countDocuments({}).hint('_id_'),
+            Order.aggregate([
+                { $match: { status: 'PAID' } },
+                { $group: { _id: null, total: { $sum: '$quantity' } } },
+            ]),
+        ]).then(([totalUsers, sales]) => {
+            statsValidUntil = Date.now() + 30000;
+            return { totalUsers, productsSoldCount: sales[0]?.total || 0 };
+        }).catch(error => {
+            statsRequest = undefined;
+            throw error;
+        });
+    }
+    return statsRequest;
+}
+
 async function generateStartMessageAndKeyboard(ctx) {
     const userId = ctx.from.id.toString();
     // FIX BUG: sebelumnya `User.findOne(...)` mengembalikan null untuk customer
     // baru, lalu `user.totalSpent` melempar TypeError -> muncul pesan
     // "Terjadi kesalahan saat memulai bot". Sekarang user dijamin ada.
     const user = ctx.state.user || await ensureUser(ctx.from);
-    const totalUsers = await User.countDocuments();
-    const productsSoldCountResult = await Order.aggregate([
-        { $match: { status: 'PAID' } },
-        { $group: { _id: null, total: { $sum: "$quantity" } } }
-    ]);
-    const productsSoldCount = productsSoldCountResult[0]?.total || 0;
+    const { totalUsers, productsSoldCount } = await getMenuStats();
 
     const totalSpentRp = (user.totalSpent || 0).toLocaleString('id-ID', { style: 'currency', currency: 'IDR', minimumFractionDigits: 0 });
     const balanceRp = (user.balance || 0).toLocaleString('id-ID', { style: 'currency', currency: 'IDR', minimumFractionDigits: 0 });
@@ -3977,23 +3991,9 @@ bot.hears(/^[^\/]/, async (ctx) => {
             delete userStates[userId];
 
             const statusMessage = await ctx.reply('Mengirim broadcast...');
-            const allUsers = await User.find({}, 'id').lean();
-            const userIds = allUsers.map(user => user.id);
-
-            let successCount = 0;
-            let failCount = 0;
-
-            // Lampirkan tombol inline (Lihat Produk / Cek Stok / Riwayat) di bawah
-            // pesan broadcast, sama seperti /start.
             const promoExtra = { parse_mode: 'Markdown', reply_markup: getPromoInlineKeyboard().reply_markup };
-            for (const id of userIds) {
-                try {
-                    await ctx.telegram.sendMessage(id, message, promoExtra);
-                    successCount++;
-                } catch (e) {
-                    failCount++;
-                }
-            }
+            const { successCount, failCount, inactiveCount } = await sendBroadcast(User, id =>
+                ctx.telegram.sendMessage(id, message, promoExtra));
 
             // Laporan hasil broadcast. Kegagalan meng-edit/mengirim laporan status
             // (mis. Telegram menolak edit) TIDAK boleh dianggap broadcast gagal —
@@ -4002,7 +4002,7 @@ bot.hears(/^[^\/]/, async (ctx) => {
             const summaryText =
                 `🚀 *Broadcast Selesai*\n\n` +
                 `✅ Berhasil terkirim: ${successCount} pengguna\n` +
-                `❌ Gagal terkirim: ${failCount} pengguna`;
+                `❌ Gagal terkirim: ${failCount} pengguna\nPenerima dinonaktifkan: ${inactiveCount}`;
             try {
                 await ctx.telegram.editMessageText(
                     ctx.chat.id,
@@ -4015,7 +4015,7 @@ bot.hears(/^[^\/]/, async (ctx) => {
                 console.error('Broadcast: gagal edit pesan status (diabaikan):', editErr.message);
                 // Fallback: kirim laporan sebagai pesan baru, tanpa Markdown agar aman.
                 await ctx.reply(
-                    `🚀 Broadcast Selesai\n\n✅ Berhasil terkirim: ${successCount} pengguna\n❌ Gagal terkirim: ${failCount} pengguna`
+                    `🚀 Broadcast Selesai\n\n✅ Berhasil terkirim: ${successCount} pengguna\n❌ Gagal terkirim: ${failCount} pengguna\nPenerima dinonaktifkan: ${inactiveCount}`
                 ).catch(() => {});
             }
             return;
@@ -4615,16 +4615,6 @@ setInterval(runStorageMaintenance, MAINTENANCE_INTERVAL_HOURS * 60 * 60 * 1000);
 // Rekonsiliasi order Pakasir yang mungkin dibayar saat bot mati (ditunda 20 detik
 // agar koneksi DB siap). Menutup celah "sudah bayar tapi bot restart".
 setTimeout(sweepPakasirOrders, 20 * 1000);
-if (ADMIN_DEFAULT_LOGIN) {
-    setTimeout(() => {
-        for (const id of ownerIdList()) {
-            bot.telegram.sendMessage(id,
-                '⚠️ Login panel web dinonaktifkan sampai kredensial aman diatur.\n' +
-                'Isi ADMIN_USERNAME dan ADMIN_PASSWORD minimal 12 karakter di Environment Render, lalu deploy ulang.'
-            ).catch(() => {});
-        }
-    }, 25 * 1000);
-}
 // Cek ulang berkala: pembayaran telat / setelah restart tetap diproses.
 setInterval(sweepPakasirOrders, 2 * 60 * 1000);
 

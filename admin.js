@@ -1307,7 +1307,7 @@ bot.action('confirm_transfer_no', adminMiddleware, async (ctx) => {
     const userId = ctx.from.id.toString();
     delete userStates[userId];
     
-    const { message, keyboard } = await adminModule.getAdminMenuMessageAndKeyboard();
+    const { message, keyboard } = await getAdminMenuMessageAndKeyboard();
     await ctx.editMessageText(message, {
         parse_mode: 'Markdown',
         reply_markup: keyboard.reply_markup

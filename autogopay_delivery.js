@@ -4,14 +4,15 @@
 module.exports = function createDelivery({ Order, telegram, formatItemsForFile, onDelivered, onReview }) {
     async function notifyReview(order) {
         if (!order || order.reviewNotifiedAt) return;
-        await onReview(order, order.deliveryReviewReason || order.paymentReviewReason || 'Perlu pemeriksaan admin.');
+        const received = await onReview(order, order.deliveryReviewReason || order.paymentReviewReason || 'Perlu pemeriksaan admin.');
+        if (!received) return;
         await Order.updateOne({ orderId: order.orderId }, { $set: { reviewNotifiedAt: new Date() } });
     }
-    async function deliver(order) {
+    async function deliver(order, confirmedReview = false) {
         const claimed = await Order.findOneAndUpdate({ orderId: order.orderId,
             paymentGateway: 'autogopay', status: 'PAID', delivered: { $ne: true },
-            $or: [{ deliveryState: 'READY' }, { deliveryState: 'RETRY', deliveryRetryAt: { $lte: new Date() } }],
-        }, { $set: { deliveryState: 'SENDING', deliveryStartedAt: new Date() }, $inc: { deliveryAttempts: 1 } }, { new: true });
+            $or: [{ deliveryState: 'READY' }, ...(confirmedReview ? [{ deliveryState: 'REVIEW' }] : []), { deliveryState: 'RETRY', deliveryRetryAt: { $lte: new Date() } }],
+        }, { $set: { deliveryState: 'SENDING', deliveryStartedAt: new Date() }, $unset: { reviewNotifiedAt: 1 }, $inc: { deliveryAttempts: 1 } }, { new: true });
         if (!claimed) return false;
         if (!claimed.customerInfo?.telegramUserId || claimed.reservedItems?.length !== claimed.quantity) {
             await Order.updateOne({ orderId: claimed.orderId }, { $set: { deliveryState: 'REVIEW',

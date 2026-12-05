@@ -120,9 +120,11 @@ const agpDelivery = require('./autogopay_delivery')({
     },
     onReview: async (order, reason) => {
         if (order.status === 'PAID') return alertOwnerDeliveryFailed(order, reason);
+        let received = false;
         for (const owner of ownerIdList()) {
-            await bot.telegram.sendMessage(owner, `⚠️ PEMBAYARAN BELUM TERKONFIRMASI LUNAS\nOrder: ${order.orderId}\n${reason}\nJangan kirim akun atau lepaskan stok sebelum cocok dengan dashboard provider.`).catch(() => {});
+            await bot.telegram.sendMessage(owner, `⚠️ PEMBAYARAN BELUM TERKONFIRMASI LUNAS\nOrder: ${order.orderId}\n${reason}\nJangan kirim akun atau lepaskan stok sebelum cocok dengan dashboard provider.`).then(() => { received = true; }, () => {});
         }
+        return received;
     },
     onDelivered: async order => {
         if (GROUP_NOTIF_ID) await sendAdminNotification(bot, order).catch(() => {});
@@ -181,6 +183,7 @@ const GROUP_NOTIF_ID = process.env.GROUP_NOTIF_ID;
 
 // Ambil userStates dari modul admin dan inisialisasi sesi pembayaran
 const { userStates } = adminModule;
+const activeBroadcastOwners = new Set();
 const paymentSessions = new Map();
 
 // Nomor WhatsApp admin untuk Pesan Manual / Pre-Order (PO).
@@ -295,22 +298,7 @@ async function runStorageMaintenance() {
         let restored = 0;
         for (const order of stranded) {
             try {
-                // KLAIM dulu (PENDING -> EXPIRED secara atomik), baru kembalikan stok.
-                // Kalau order keburu dibayar/diproses, klaim gagal & stok tidak disentuh
-                // (mencegah akun terkirim ke pembeli SEKALIGUS balik ke stok).
-                const claimed = await Order.findOneAndUpdate(
-                    { _id: order._id, status: 'PENDING' },
-                    { $set: { status: 'EXPIRED' } }
-                );
-                if (!claimed) continue;
-                restored += 1;
-                await Product.updateOne(
-                    { id: order.productId, 'variants.slug': order.variantSlug },
-                    {
-                        $push: { 'variants.$.stock': { $each: order.reservedItems } },
-                        $pull: { 'variants.$.reserved_stock': { $in: order.reservedItems } }
-                    }
-                );
+                if (await expireLegacyReservation(order.orderId)) restored++;
             } catch (itemError) {
                 console.error(`Gagal memulihkan stok order ${order.orderId}:`, itemError.message);
             }
@@ -458,7 +446,7 @@ async function notifyOwnerNewOrder(order) {
 
 async function alertOwnerDeliveryFailed(order, reason) {
     const owners = ownerIdList();
-    if (owners.length === 0) return;
+    if (owners.length === 0) return false;
     const head = [
         '🚨 *GAGAL KIRIM AKUN KE CUSTOMER*',
         '',
@@ -471,15 +459,17 @@ async function alertOwnerDeliveryFailed(order, reason) {
         `Periksa chat pembeli dahulu. Jika belum diterima, kirim akun yang sama dari file berikut; gunakan \`/resend ${order.orderId}\` bila customer sudah bisa menerima.`,
     ].join('\n');
     const fileContent = formatItemsForFile(order.reservedItems || []);
+    let received = false;
     for (const o of owners) {
         await bot.telegram.sendMessage(o, head, { parse_mode: 'Markdown' })
-            .catch(() => bot.telegram.sendMessage(o, head.replace(/\\([_*`\[])/g, '$1').replace(/[*`]/g, '')).catch(() => {}));
+            .catch(() => bot.telegram.sendMessage(o, head.replace(/\\([_*`\[])/g, '$1').replace(/[*`]/g, ''))).then(() => { received = true; }, () => {});
         await bot.telegram.sendDocument(
             o,
             { source: Buffer.from(fileContent || '(kosong)', 'utf-8'), filename: `BELUM_TERKIRIM_${order.orderId}.txt` },
             { caption: `Akun order ${order.orderId} (belum terkirim ke customer)` }
-        ).catch(() => {});
+        ).then(() => { received = true; }, () => {});
     }
+    return received;
 }
 
 // Kirim satu pesan: coba Markdown dulu, fallback ke teks biasa.
@@ -1401,27 +1391,45 @@ async function generateProductListMessageAndKeyboard(page = 1) {
 // BARU: /stock kini mengembalikan pesan + INLINE KEYBOARD daftar produk,
 // sehingga customer bisa langsung menekan nomor produk untuk melihat detail
 // dan membeli tanpa harus membuka menu 'List Produk' lagi.
-async function generateStockMessageAndKeyboard() {
-    const products = await Product.aggregate([{ $sort: { name: 1 } }, { $project: PRODUCT_MENU_FIELDS }]);
+let stockMenuRequest;
+let stockMenuValidUntil = 0;
+function generateStockMessageAndKeyboard() {
+    if (!stockMenuRequest || Date.now() >= stockMenuValidUntil) {
+        stockMenuValidUntil = Infinity;
+        stockMenuRequest = buildStockMenu().then(menu => {
+            stockMenuValidUntil = Date.now() + 3000;
+            return menu;
+        }).catch(error => {
+            stockMenuRequest = undefined;
+            throw error;
+        });
+    }
+    return stockMenuRequest;
+}
+async function buildStockMenu() {
+    const products = await Product.aggregate([{ $sort: { name: 1, _id: 1 } }, { $limit: 51 }, { $project: PRODUCT_MENU_FIELDS }]);
     let message = `🛒 *Informasi Stok*\n- Tanggal: ${new Date().toLocaleString('id-ID', { timeZone: 'Asia/Jakarta' })}\n────────────✧\n`;
     const productButtons = [];
 
     if (!products || products.length === 0) {
         message += 'Saat ini belum ada produk yang tersedia.';
     } else {
-        products.forEach((p, index) => {
+        products.slice(0, 50).forEach((p, index) => {
             const variants = Array.isArray(p.variants) ? p.variants : [];
             const totalStock = variants.reduce((sum, v) => sum + (v.stockCount || 0), 0);
             const stockEmoji = totalStock > 0 ? '✅' : '❌';
             const productNumber = index + 1;
             // FIX BUG: nama produk di-escape agar karakter _ * ` [ ] tidak
             // merusak parsing Markdown (pesan gagal terkirim).
-            message += `${stockEmoji} *[${productNumber}]* ${escapeMd(String(p.name || '-').toUpperCase())} → x${totalStock}\n`;
+            const line = `${stockEmoji} *[${productNumber}]* ${escapeMd(Array.from(String(p.name || '-').toUpperCase()).slice(0, 80).join(''))} → x${totalStock}\n`;
+            if (message.length + line.length > 3800) return;
+            message += line;
             // Batas aman inline keyboard Telegram (maks 100 tombol / pesan).
             if (productButtons.length < 50) {
                 productButtons.push(Markup.button.callback(`${productNumber}`, `show_product_${p.id}_page_1`));
             }
         });
+        if (productButtons.length < products.length) message += 'Produk lainnya tersedia melalui List Produk.\n';
         message += `────────────✧\n`;
         message += `_Tekan tombol angka di bawah untuk melihat detail varian & membeli._`;
     }
@@ -3033,27 +3041,34 @@ async function pakasirStatusOf(txnId) {
 }
 
 // PENDING -> EXPIRED secara atomik, BARU stok dikembalikan (tidak mungkin dobel).
+async function expireLegacyReservation(orderId) {
+    return mongoose.connection.transaction(async session => {
+        const order = await Order.findOneAndUpdate(
+            { orderId, status: 'PENDING', paymentGateway: { $ne: 'autogopay' } },
+            { $set: { status: 'EXPIRED' } }, { session, new: true });
+        if (!order) return null;
+        const items = order.reservedItems || [];
+        if (items.length) {
+            const restored = await Product.updateOne({ id: order.productId, variants: { $elemMatch: {
+                slug: order.variantSlug, reserved_stock: { $all: items }, stock: { $nin: items }
+            } } }, {
+                $addToSet: { 'variants.$.stock': { $each: items } },
+                $pull: { 'variants.$.reserved_stock': { $in: items } }
+            }, { session });
+            if (!restored.modifiedCount) throw Error('Reservasi stok tidak cocok untuk ' + orderId);
+        }
+        return order;
+    });
+}
+
 async function expirePakasirOrder(orderId) {
-    const order = await Order.findOneAndUpdate(
-        { orderId, status: 'PENDING', paymentGateway: { $ne: 'autogopay' } },
-        { $set: { status: 'EXPIRED' } },
-        { new: true }
-    );
+    const order = await expireLegacyReservation(orderId);
     if (!order) return false;
     if (order.qrMsgId && order.customerInfo && order.customerInfo.telegramUserId) {
         await bot.telegram.deleteMessage(order.customerInfo.telegramUserId, order.qrMsgId).catch(() => {});
     }
     if (order.gmailResultMsgId && order.customerInfo && order.customerInfo.telegramUserId) {
         await bot.telegram.deleteMessage(order.customerInfo.telegramUserId, order.gmailResultMsgId).catch(() => {});
-    }
-    if (order.reservedItems && order.reservedItems.length > 0) {
-        await Product.updateOne(
-            { id: order.productId, 'variants.slug': order.variantSlug },
-            {
-                $push: { 'variants.$.stock': { $each: order.reservedItems } },
-                $pull: { 'variants.$.reserved_stock': { $in: order.reservedItems } }
-            }
-        ).catch((e) => console.error(`[PAKASIR] gagal kembalikan stok ${orderId}:`, e.message));
     }
     return true;
 }
@@ -3178,8 +3193,8 @@ async function sweepPakasirOrders() {
                     }
                     console.log(`[PAKASIR SWEEP] ${o.orderId} ternyata sudah dibayar -> diproses.`);
                 } else if (st === 'canceled' || st === 'cancelled' || st === 'expired' || st === 'failed') {
-                    await Order.updateOne({ _id: o._id }, { $set: { pakasirFinal: true } }).catch(() => {});
                     if (o.status === 'PENDING') await expirePakasirOrder(o.orderId);
+                    await Order.updateOne({ _id: o._id }, { $set: { pakasirFinal: true } });
                 } else if (st === 'pending' && o.status === 'PENDING' && age > 15 * 60 * 1000) {
                     // Tidak ada polling aktif (mis. bot restart) & belum dibayar -> kembalikan stok.
                     // Order tetap dipantau: kalau dibayar telat, akun tetap dikirim.
@@ -3990,34 +4005,20 @@ bot.hears(/^[^\/]/, async (ctx) => {
             const message = ctx.message.text;
             delete userStates[userId];
 
+            if (activeBroadcastOwners.has(userId)) return ctx.reply('Broadcast sebelumnya masih berjalan.');
             const statusMessage = await ctx.reply('Mengirim broadcast...');
-            const promoExtra = { parse_mode: 'Markdown', reply_markup: getPromoInlineKeyboard().reply_markup };
-            const { successCount, failCount, inactiveCount } = await sendBroadcast(User, id =>
-                ctx.telegram.sendMessage(id, message, promoExtra));
-
-            // Laporan hasil broadcast. Kegagalan meng-edit/mengirim laporan status
-            // (mis. Telegram menolak edit) TIDAK boleh dianggap broadcast gagal —
-            // dulu error di sini naik ke catch luar dan memunculkan notif
-            // "Terjadi kesalahan" walau pengiriman sebenarnya berhasil.
-            const summaryText =
-                `🚀 *Broadcast Selesai*\n\n` +
-                `✅ Berhasil terkirim: ${successCount} pengguna\n` +
-                `❌ Gagal terkirim: ${failCount} pengguna\nPenerima dinonaktifkan: ${inactiveCount}`;
-            try {
-                await ctx.telegram.editMessageText(
-                    ctx.chat.id,
-                    statusMessage.message_id,
-                    null,
-                    summaryText,
-                    { parse_mode: 'Markdown' }
-                );
-            } catch (editErr) {
-                console.error('Broadcast: gagal edit pesan status (diabaikan):', editErr.message);
-                // Fallback: kirim laporan sebagai pesan baru, tanpa Markdown agar aman.
-                await ctx.reply(
-                    `🚀 Broadcast Selesai\n\n✅ Berhasil terkirim: ${successCount} pengguna\n❌ Gagal terkirim: ${failCount} pengguna\nPenerima dinonaktifkan: ${inactiveCount}`
-                ).catch(() => {});
-            }
+            const chatId = ctx.chat.id;
+            const extra = { parse_mode: 'Markdown', reply_markup: getPromoInlineKeyboard().reply_markup };
+            activeBroadcastOwners.add(userId);
+            sendBroadcast(User, id => bot.telegram.sendMessage(id, message, extra))
+                .then(async ({ successCount, failCount, inactiveCount }) => {
+                    const summary = `🚀 Broadcast selesai\nTerkirim: ${successCount}\nGagal: ${failCount}\nPenerima dinonaktifkan: ${inactiveCount}`;
+                    await bot.telegram.editMessageText(chatId, statusMessage.message_id, null, summary)
+                        .catch(() => bot.telegram.sendMessage(chatId, summary).catch(() => {}));
+                }, async err => {
+                    console.error('[Broadcast]', err.message);
+                    await bot.telegram.sendMessage(chatId, 'Broadcast terhenti sebelum selesai.').catch(() => {});
+                }).finally(() => activeBroadcastOwners.delete(userId));
             return;
 
         } else if (userState.state === 'awaiting_snk') {
@@ -4565,7 +4566,7 @@ bot.command('tandaikirim', async (ctx) => {
 bot.command('resend', async (ctx) => {
     const ADMIN_IDS = (process.env.OWNER_ID || '').split(',').map(id => id.trim()).filter(Boolean);
     if (!ADMIN_IDS.includes(String(ctx.from.id))) return;
-    const orderId = ctx.message.text.replace(/^\/resend(@\w+)?\s*/i, '').trim();
+    const orderId = ctx.message.text.replace(/^\/resend(@\w+)?\s*/i, '').trim().split(/\s+/)[0];
     if (!orderId) {
         return ctx.reply('Format: `/resend <ID_ORDER>`\nLihat daftar dengan /belumkirim', { parse_mode: 'Markdown' });
     }
@@ -4576,7 +4577,13 @@ bot.command('resend', async (ctx) => {
         if (!order.reservedItems || order.reservedItems.length === 0) {
             return ctx.reply('❌ Data akun order ini sudah kosong (kemungkinan sudah lewat masa retensi). Tidak bisa dikirim ulang otomatis.');
         }
-        const ok = await deliverAccountsToCustomer(order, String(order.paymentGateway || '').toLowerCase() === 'dana' ? 'DANA' : 'QRIS');
+        if (order.paymentGateway === 'autogopay' && order.deliveryState === 'REVIEW' &&
+            !/\s+SUDAH_CEK$/.test(ctx.message.text)) {
+            return ctx.reply(`Periksa chat pelanggan dahulu. Jika pesanan belum diterima, kirim /resend ${orderId} SUDAH_CEK`);
+        }
+        const ok = order.paymentGateway === 'autogopay'
+            ? await agpDelivery.deliver(order, /\s+SUDAH_CEK$/.test(ctx.message.text))
+            : await deliverAccountsToCustomer(order, String(order.paymentGateway || '').toLowerCase() === 'dana' ? 'DANA' : 'QRIS');
         await ctx.reply(ok ? `✅ Akun order \`${orderId}\` berhasil dikirim ulang ke customer.` : `❌ Masih gagal kirim ke customer untuk \`${orderId}\`. Cek apakah bot diblokir user.`, { parse_mode: 'Markdown' });
     } catch (err) {
         await ctx.reply(`❌ Gagal: ${err.message}`);
@@ -4678,13 +4685,43 @@ bot.command('agpstatus', async ctx => {
 });
 // Cek langsung ke AutoGoPay untuk setiap order AutoGoPay yang masih PENDING, lalu
 // selesaikan yang statusnya sudah pasti (lunas → kirim akun; expire/cancel → stok kembali).
+// Owner matches an orphaned local reservation against the merchant dashboard.
+bot.command('agppulihkan', async ctx => {
+    const owner = String(ctx.from.id);
+    if (!ownerIdList().includes(owner) || ctx.chat?.type !== 'private') return;
+    const [, orderId, txnId, confirmation, extra] = ctx.message.text.trim().split(/\s+/);
+    if (!orderId || !txnId || confirmation !== 'SUDAH_CEK' || extra) {
+        return ctx.reply('Cocokkan pesanan, waktu, dan nominal di dashboard merchant. Jika invoice ditemukan: /agppulihkan ID_ORDER ID_TRANSAKSI SUDAH_CEK. Hanya jika dashboard memastikan invoice tidak terbit setelah 30 menit: /agppulihkan ID_ORDER TIDAK_TERBIT SUDAH_CEK.');
+    }
+    const filter = { orderId, paymentGateway: 'autogopay', status: 'PENDING', autogopayTxnId: null };
+    try {
+        const order = await Order.findOne(filter).lean();
+        if (!order) return ctx.reply('Pesanan pending tanpa ID tidak ditemukan.');
+        if (txnId === 'TIDAK_TERBIT') {
+            if (!await agpSafety.expire(orderId, 'cancelled', owner)) return ctx.reply('Pesanan sudah berubah. Cek /agpcek.');
+        } else {
+            const provider = await autogopay.checkPaymentStatus(txnId);
+            if (!provider.providerOrderId || !['pending','completed','cancelled','expired'].includes(provider.status) ||
+                Number(provider.amount) !== Number(order.totalPaid || order.amount) ||
+                (order.depositId && order.depositId !== String(provider.providerOrderId))) {
+                return ctx.reply('Data provider tidak cocok. Periksa transaksi di dashboard.');
+            }
+            const result = await Order.updateOne(filter, { $set: { autogopayTxnId: txnId,
+                depositId: String(provider.providerOrderId), paymentReviewReason: 'Transaksi dicocokkan owner ' + owner } });
+            if (!result.modifiedCount) return ctx.reply('Pesanan sudah berubah. Cek /agpcek.');
+        }
+        return ctx.reply('Verifikasi tersimpan. Jalankan /agpcek lalu /agplanjut setelah semua invoice selesai.');
+    } catch (err) {
+        return ctx.reply(err.code === 11000 ? 'Transaksi sudah terkait pesanan lain.' : 'Pemulihan belum selesai. Periksa umur pesanan, status provider, dan reservasi stok.');
+    }
+});
 bot.command('agpcek', async ctx => {
     if (!ownerIdList().includes(String(ctx.from.id))) return;
     const orders = await Order.find({ paymentGateway: 'autogopay', status: 'PENDING' }).sort({ createdAt: 1 }).limit(10).lean();
     if (!orders.length) return ctx.reply('Tidak ada order AutoGoPay yang PENDING. Kalau circuit masih dihentikan, kirim /agplanjut.');
     const lines = [];
     for (const o of orders) {
-        let status = 'tanpa ID transaksi (cocokkan manual di dashboard)';
+        let status = 'tanpa ID transaksi (cocokkan di dashboard lalu gunakan /agppulihkan)';
         if (o.autogopayTxnId) {
             status = await autogopayStatusOf(o.autogopayTxnId, o.totalPaid || o.amount) || 'tidak terbaca (API gagal / nominal beda)';
             if (status === 'completed') await settleAutoGoPay(o).catch(e => { status += ` → gagal diproses: ${e.message}`; });

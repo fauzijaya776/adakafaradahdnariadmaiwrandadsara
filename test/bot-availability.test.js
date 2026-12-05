@@ -113,3 +113,47 @@ test('a returning private user re-enters broadcast without replacing their accou
     assert.equal(writes[0].update.$set.balance, undefined);
     assert.equal(writes[1].update.$unset, undefined);
 });
+
+test('concurrent stock opens share a query and keep long catalogues within the Telegram message limit', async () => {
+    let calls = 0;
+    const context = { Product: { aggregate: async () => {
+        calls++;
+        return Array.from({ length: 51 }, (_, id) => ({ id, name: 'p'.repeat(120), variants: [] }));
+    } }, escapeMd: text => text, Markup: { inlineKeyboard: rows => rows, button: { callback: () => ({}) } } };
+    const start = source.indexOf('const PRODUCT_MENU_FIELDS =');
+    vm.runInNewContext(source.slice(start, source.indexOf('async function generateStockTextMessage', start)), context);
+    const [a,b] = await Promise.all([context.generateStockMessageAndKeyboard(), context.generateStockMessageAndKeyboard()]);
+    assert.equal(a,b); assert.equal(calls,1);
+    assert.ok(a.message.length < 4096);
+    assert.match(a.message, /Produk lainnya/);
+});
+
+test('legacy stock restoration rolls back expiry on failure and restores only once on retry', async () => {
+    let state = { status: 'PENDING', stock: [] };
+    let fail = true;
+    const context = {
+        mongoose: { connection: { transaction: async work => {
+            const session = structuredClone(state);
+            const order = await work(session);
+            state = session;
+            return order;
+        } } },
+        Order: { findOneAndUpdate: async (filter, update, { session }) => {
+            if (session.status !== filter.status) return null;
+            session.status = update.$set.status;
+            return { productId: 'p', variantSlug: 'v', reservedItems: ['item'] };
+        } },
+        Product: { updateOne: async (filter, update, { session }) => {
+            if (fail) return { modifiedCount: 0 };
+            session.stock.push(...update.$addToSet['variants.$.stock'].$each);
+            return { modifiedCount: 1 };
+        } },
+    };
+    vm.runInNewContext(source.slice(source.indexOf('async function expireLegacyReservation'), source.indexOf('async function expirePakasirOrder')), context);
+    await assert.rejects(context.expireLegacyReservation('order'));
+    assert.equal(state.status, 'PENDING');
+    fail = false;
+    await context.expireLegacyReservation('order');
+    assert.equal(await context.expireLegacyReservation('order'), null);
+    assert.deepEqual(state, { status: 'EXPIRED', stock: ['item'] });
+});

@@ -2,7 +2,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const createDelivery = require('../autogopay_delivery');
-function harness() {
+function harness(onReview = () => true) {
     const state={orderId:'agp-1',paymentGateway:'autogopay',status:'PAID',delivered:false,
         deliveryState:'READY',deliveryAttempts:0,reservedItems:['same-account'],quantity:1,
         customerInfo:{telegramUserId:'u'},amount:10000};
@@ -25,7 +25,7 @@ function harness() {
         return ['READY','RETRY'].includes(state.deliveryState)?[structuredClone(state)]:[];
     }})})};
     const api=createDelivery({Order,telegram:{sendDocument:async()=>{sent++;if(sendError)throw sendError;return {message_id:42};}},
-        formatItemsForFile:items=>items.join('\n'),onDelivered:async()=>{},onReview:async()=>{notified++;}});
+        formatItemsForFile:items=>items.join('\n'),onDelivered:async()=>{},onReview:async()=>{notified++;return onReview();}});
     return {api,state,get sent(){return sent;},get notified(){return notified;},
         set failSave(value){failSave=value;},set sendError(value){sendError=value;}};
 }
@@ -53,4 +53,19 @@ test('blocked customer and missing inventory enter manual review rather than rep
     const h=harness();h.sendError={response:{error_code:403}};await h.api.deliver(h.state);await h.api.recover();assert.equal(h.sent,1);
     const invalid=harness();invalid.state.reservedItems=[];await invalid.api.deliver(invalid.state);
     assert.equal(invalid.sent,0);assert.equal(invalid.state.deliveryState,'REVIEW');
+});
+
+test('unacknowledged review alerts retry and only explicit owner confirmation can resend', async () => {
+    let received = false;
+    const h = harness(() => received);
+    h.state.deliveryState = 'REVIEW';
+    await h.api.recover();
+    assert.equal(h.state.reviewNotifiedAt, undefined);
+    received = true;
+    await h.api.recover();
+    assert.equal(h.notified, 2);
+    assert.equal(await h.api.deliver(h.state), false);
+    await Promise.all([h.api.deliver(h.state, true), h.api.deliver(h.state, true)]);
+    assert.equal(h.sent, 1);
+    assert.equal(h.state.delivered, true);
 });

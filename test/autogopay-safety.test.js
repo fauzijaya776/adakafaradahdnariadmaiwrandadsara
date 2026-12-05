@@ -122,3 +122,17 @@ test('cancelled invoices block new generation until their original expiry, even 
     await assert.rejects(h.tx(s=>h.safety.claimGeneration('next','u',s,new Date(+now+120000))));
     assert.equal(+h.state.settings.autogopayNextGenerateAt,+h.state.order.autogopayExpiresAt);
 });
+
+test('owner verification can release an aged missing invoice only once', async () => {
+    const h = harness();
+    h.state.order.createdAt = new Date();
+    await assert.rejects(h.safety.expire('AGP-1', 'cancelled', 'owner'));
+    h.state.order.createdAt = new Date(Date.now() - 3600000);
+    h.state.order.autogopayTxnId = 'known';
+    await assert.rejects(h.safety.expire('AGP-1', 'cancelled', 'owner'));
+    delete h.state.order.autogopayTxnId;
+    assert.equal(await h.safety.expire('AGP-1', 'cancelled', 'owner'), true);
+    assert.equal(await h.safety.expire('AGP-1', 'cancelled', 'owner'), false);
+    assert.match(h.state.order.paymentReviewReason, /owner/);
+    assert.deepEqual(h.state.product.variants[0].stock, ['B','A']);
+});

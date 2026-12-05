@@ -215,7 +215,8 @@ async function cleanOrders() {
     line();
 
     const junkCutoff = new Date(Date.now() - JUNK_ORDER_TTL_HOURS * 60 * 60 * 1000);
-    const junkFilter = { paymentGateway: { $ne: 'autogopay' }, status: { $ne: 'PAID' }, createdAt: { $lt: junkCutoff } };
+    const pakasirCutoff = new Date(Date.now() - Math.max(26, JUNK_ORDER_TTL_HOURS) * 3600000);
+    const junkFilter = { $or: [{ paymentGateway: { $ne: 'pakasir' } }, { createdAt: { $lt: pakasirCutoff } }], paymentGateway: { $ne: 'autogopay' }, status: { $ne: 'PAID' }, createdAt: { $lt: junkCutoff } };
     const junkCount = await Order.countDocuments(junkFilter);
 
     console.log(`1. Order TIDAK LUNAS lebih tua dari ${JUNK_ORDER_TTL_HOURS} jam`);
@@ -293,11 +294,14 @@ async function cleanOrders() {
     });
     console.log(`4. Order tidak lunas tanpa expiresAt: ${needTtl}`);
     if (needTtl > 0 && APPLY) {
-        const result = await Order.updateMany(
-            { status: { $ne: 'PAID' }, paymentGateway: { $ne: 'autogopay' }, expiresAt: { $exists: false } },
-            { $set: { expiresAt: new Date(Date.now() + JUNK_ORDER_TTL_HOURS * 60 * 60 * 1000) } }
-        );
-        console.log(`   -> ${result.modifiedCount} dokumen dijadwalkan kedaluwarsa.`);
+        for (const pakasir of [false, true]) {
+            const hours = pakasir ? Math.max(26, JUNK_ORDER_TTL_HOURS) : JUNK_ORDER_TTL_HOURS;
+            const result = await Order.updateMany(
+                { status: { $ne: 'PAID' }, paymentGateway: pakasir ? 'pakasir' : { $nin: ['pakasir', 'autogopay'] }, expiresAt: { $exists: false } },
+                { $set: { expiresAt: new Date(Date.now() + hours * 3600000) } }
+            );
+            console.log(`   -> ${result.modifiedCount} dokumen dijadwalkan kedaluwarsa.`);
+        }
     } else if (needTtl > 0) {
         console.log('   -> (dry run, tidak diubah)');
     }

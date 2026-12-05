@@ -55,11 +55,17 @@ module.exports = function createSafety({ mongoose, Order, Product, User, Setting
         return variant && items.length === order.quantity && new Set(items).size === items.length &&
             items.every(item => variant.reserved_stock.includes(item) && !variant.stock.includes(item));
     }
-    async function expire(orderId, terminalStatus) {
+    async function expire(orderId, terminalStatus, absentVerifiedBy) {
         if (!['expired', 'cancelled'].includes(terminalStatus)) throw new Error('Status terminal provider wajib terverifikasi.');
         return transaction(async session => {
             const order = await Order.findOne({ orderId, paymentGateway: 'autogopay' }).session(session);
             if (!order || order.status !== 'PENDING') return false;
+            if (absentVerifiedBy) {
+                const created = new Date(order.createdAt).getTime();
+                if (order.autogopayTxnId || order.depositId || !Number.isFinite(created) ||
+                    Date.now() - created < 30 * 60000) throw Error('Order belum memenuhi syarat verifikasi tanpa invoice.');
+                order.paymentReviewReason = 'Dashboard diperiksa owner ' + absentVerifiedBy + ': invoice tidak pernah terbit.';
+            }
             const product = await Product.findOne({ id: order.productId }).session(session);
             const variant = variantFor(product, order);
             if (!heldItems(order, variant)) throw new Error('Reservasi stok tidak cocok; perlu pemeriksaan admin.');
@@ -68,7 +74,7 @@ module.exports = function createSafety({ mongoose, Order, Product, User, Setting
             variant.stock.push(...items);
             order.status = terminalStatus === 'cancelled' ? 'CANCELLED' : 'EXPIRED';
             order.inventoryState = 'RELEASED';
-            order.providerTerminalAt = new Date();
+            if (!absentVerifiedBy) order.providerTerminalAt = new Date();
             // Keep the paid/cancelled audit trail. No TTL on unresolved or protected orders.
             order.expiresAt = undefined; order.activeBuyerKey = undefined;
             await product.save({ session }); await order.save({ session });
@@ -103,6 +109,8 @@ module.exports = function createSafety({ mongoose, Order, Product, User, Setting
             order.inventoryState = items ? 'SOLD' : 'REVIEW';
             order.deliveryState = items ? 'READY' : 'REVIEW';
             order.deliveryReviewReason = items ? undefined : 'Pembayaran diterima; stok perlu ditangani admin atau refund manual.';
+            order.reviewNotifiedAt = undefined;
+            order.paymentReviewAt = undefined;
             order.status = 'PAID'; order.paidAt = new Date();
             order.expiresAt = undefined; order.activeBuyerKey = undefined;
             // Order + inventory + customer accounting commit together or all roll back.

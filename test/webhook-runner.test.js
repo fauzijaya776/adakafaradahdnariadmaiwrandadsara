@@ -11,7 +11,7 @@ const secret = 'a'.repeat(64);
 const flush = () => new Promise(resolve => setImmediate(resolve));
 
 async function fixture(t, { execute = async () => {}, seen = new Map(), failReceipt = false,
-    configuredSecret = secret, renderOrigin = origin, text = '/start', onInterrupted, webhookError = {} } = {}) {
+    configuredSecret = secret, renderOrigin = origin, text = '/start', onInterrupted, webhookError = {}, primary = origin, dataReady = () => true, onIncident, onStall } = {}) {
     const app = express();
     const bot = new Telegraf('123:test'); const calls = [];
     bot.telegram.callApi = async (method, payload) => {
@@ -26,7 +26,7 @@ async function fixture(t, { execute = async () => {}, seen = new Map(), failRece
             assert.equal(key._id, '123@' + origin); assert.equal(options.upsert, true);
             assert.match(update.$setOnInsert.secret, /^[a-f0-9]{64}$/); return { secret };
         } } : { createIndex: async () => {}, insertOne: async doc => {
-            if (failReceipt) throw Error('offline');
+            if (typeof failReceipt === 'function' ? failReceipt() : failReceipt) throw Error('offline');
             if (seen.has(doc._id)) throw Object.assign(Error('duplicate'), { code: 11000 });
             seen.set(doc._id, doc);
         }, findOne: async f => seen.get(f._id),
@@ -37,7 +37,7 @@ async function fixture(t, { execute = async () => {}, seen = new Map(), failRece
             Object.assign(prior,u.$set);
             return {matchedCount:1};
         } } };
-    const runner = create({ bot, app, origin: renderOrigin, token: '123:test', configuredSecret, db, onInterrupted, dataReady: () => true });
+    const runner = create({ bot, app, origin: renderOrigin, token: '123:test', configuredSecret, db, onInterrupted, dataReady, primary, onIncident, onStall });
     const guard = guardFactory({ isOwner: () => false, onError: e => { throw e; } });
     bot.use((ctx, next) => runner.track(ctx.update, guard.dispatch(ctx, () => runner.once(ctx.update, next))));
     bot.use(execute);
@@ -57,11 +57,11 @@ test('Render registers the verified production URL, preserves the Telegram backl
     const h = await fixture(t, { configuredSecret: '', execute: () => { handled++; } });
     const registration = h.calls.find(x => x.method === 'setWebhook').payload;
     assert.equal(registration.url, origin + '/telegram/update');
-    assert.equal(registration.secret_token, secret); assert.equal(registration.drop_pending_updates, false);
+    assert.match(registration.secret_token, /^[a-f0-9]{64}$/); assert.equal(registration.drop_pending_updates, false);
     assert.equal(h.runner.isHealthy(), true);
     assert.equal((await h.post(10, 'wrong')).status, 403); assert.equal(handled, 0);
-    assert.equal((await h.post(-1)).status, 400);
-    assert.equal((await h.post(10)).status, 200); assert.equal(handled, 1);
+    assert.equal((await h.post(-1, registration.secret_token)).status, 400);
+    assert.equal((await h.post(10, registration.secret_token)).status, 200); assert.equal(handled, 1);
 });
 
 test('duplicate deliveries wait for the same handler, with replay protection across restart', async t => {
@@ -76,7 +76,7 @@ test('duplicate deliveries wait for the same handler, with replay protection acr
 
 test('receipt storage failure, stopped admission and shutdown request redelivery', async t => {
     let handled = 0; const h = await fixture(t, { failReceipt: true, execute: () => { handled++; } });
-    assert.equal((await h.post(30)).status, 503); assert.equal(handled, 0);
+    assert.equal((await h.post(30)).status, 503); assert.equal(h.runner.isHealthy(),false); assert.equal(handled, 0);
     h.guard.stop(); assert.equal((await h.post(31)).status, 503);
     h.runner.stop(); assert.equal((await h.post(32)).status, 503);
     assert.ok(!h.calls.some(x => x.method === 'deleteWebhook'));
@@ -106,7 +106,9 @@ test('replays interrupted menu once, waits for live claims and never repeats fin
 
 test('the supervisor repairs rejected webhook credentials without dropping updates or looping', async t => {
     t.mock.timers.enable({apis:['setTimeout']});
-    const h = await fixture(t, {webhookError:{last_error_date:123,last_error_message:'Wrong response: 403 Forbidden'}});
+    const webhookError = {};
+    const h = await fixture(t, {webhookError});
+    Object.assign(webhookError,{last_error_date:123,last_error_message:'Wrong response: 403 Forbidden'});
     const registrations = () => h.calls.filter(c => c.method === 'setWebhook');
     assert.equal(registrations().length,1);
     t.mock.timers.tick(60000); await flush();
@@ -114,4 +116,97 @@ test('the supervisor repairs rejected webhook credentials without dropping updat
     assert.equal(registrations()[1].payload.drop_pending_updates,false);
     t.mock.timers.tick(60000); await flush();
     assert.equal(registrations().length,2);
+});
+
+test('automatic secret survives cold starts without MongoDB, menu retries until initialization', async t => {
+    let ready=false, handled=0;
+    const args={configuredSecret:'', dataReady:()=>ready,execute:()=>{handled++;}};
+    const a=await fixture(t,args), b=await fixture(t,args);
+    const key=h=>h.calls.find(x=>x.method==='setWebhook').payload.secret_token;
+    assert.equal(key(a),key(b));
+    assert.equal(a.runner.isHealthy(),false);
+    assert.equal((await a.post(80,key(a))).status,503);
+    assert.equal(handled,0);
+    ready=true;
+    assert.equal((await a.post(80,key(a))).status,200);
+    assert.equal(handled,1);
+    assert.equal(a.runner.isHealthy(),true);
+});
+
+test('automatic origin follows Render but does not steal an existing webhook', async t => {
+    const foreign=await fixture(t,{primary:null,renderOrigin:'https://other.onrender.com'});
+    assert.equal(foreign.runner.mode,'standby');
+    assert.equal(foreign.calls.some(x=>x.method==='setWebhook'),false);
+    const fresh=await fixture(t,{primary:null,renderOrigin:'https://fresh.onrender.com', webhookError:{url:''}});
+    assert.equal(fresh.calls.find(x=>x.method==='setWebhook').payload.url,'https://fresh.onrender.com/telegram/update');
+});
+
+test('a slow handler times out its HTTP connection, retries join without executing twice',async t=>{
+    t.mock.timers.enable({apis:['setTimeout','Date'],now:1000000});
+    let release, enter, handled=0;
+    const started=new Promise(r=>{enter=r;});
+    const h=await fixture(t,{execute:()=>{handled++;enter();return new Promise(r=>{release=r;});}});
+    const one=h.post(81);
+    await started;
+    t.mock.timers.tick(31000);
+    assert.equal(h.runner.isHealthy(),false);
+    assert.equal((await one).status,503);
+    const retry=h.post(81);
+    release();
+    assert.equal((await retry).status,200);
+    assert.equal(handled,1);
+    assert.equal(h.runner.isHealthy(),true);
+});
+
+test('sustained stuck work alerts once and requests a single controlled restart',async t=>{
+    t.mock.timers.enable({apis:['setTimeout','Date'],now:1000000});
+    let check;
+    const native = global.setInterval;
+    t.mock.method(global,'setInterval',(fn,ms,...args)=>{
+        if (ms===10000) check=fn;
+        return native(fn,ms,...args);
+    });
+    let release,enter,restarts=0,alerts=0;
+    const started=new Promise(r=>{enter=r;});
+    const h=await fixture(t,{onStall:()=>{restarts++;},onIncident:()=>{alerts++;},
+        execute:()=>{enter();return new Promise(r=>{release=r;});}});
+    const p=h.post(82);await started;
+    for(let i=0;i<32;i++){t.mock.timers.tick(10000);check();await flush();}
+    release();await flush();
+    assert.equal((await p).status,503);
+    assert.equal(restarts,1);
+    assert.equal(alerts,1);
+});
+
+test('a sustained backlog is visible in readiness and clears after Telegram drains it',async t=>{
+    t.mock.timers.enable({apis:['setTimeout','Date'],now:1000000});
+    const info={pending_update_count:30};
+    const h=await fixture(t,{webhookError:info});
+    for(let i=0;i<2;i++){t.mock.timers.tick(60000);await flush();}
+    assert.equal(h.runner.isHealthy(),false);
+    info.pending_update_count=0;
+    t.mock.timers.tick(60000);await flush();
+    assert.equal(h.runner.isHealthy(),true);
+});
+
+test('failed write makes readiness fail until a real write succeeds, never executes during failure',async t=>{
+    let fail=true,handled=0;
+    const h=await fixture(t,{failReceipt:()=>fail,execute:()=>{handled++;}});
+    assert.equal((await h.post(99)).status,503);
+    assert.equal(h.runner.isHealthy(),false);
+    assert.equal(h.runner.stats().writeFailed,true);
+    assert.equal(handled,0);
+    fail=false;
+    assert.equal((await h.post(99)).status,200);
+    assert.equal(h.runner.isHealthy(),true);
+    assert.equal(handled,1);
+});
+
+test('a failed maintenance response does not acknowledge the request',async t=>{
+    t.mock.timers.enable({apis:['Date'],now:1000000});
+    let executed=false;
+    const h=await fixture(t,{text:'customer message',dataReady:()=>false,execute:()=>{executed=true;}});
+    t.mock.timers.tick(20000);
+    assert.equal((await h.post(101)).status,503);
+    assert.equal(executed,false);
 });

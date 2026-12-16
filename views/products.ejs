@@ -29,7 +29,7 @@
                         <td class="px-4 py-4 font-semibold text-gray-800"><%= product.name %></td>
                         <td class="px-4 py-4 text-sm text-gray-600"><%= product.description %></td>
                         <td class="px-4 py-4 font-medium"><%= product.totalStock %></td>
-                        <td class="px-4 py-4 font-medium"><%= product.variants.length %></td>
+                        <td class="px-4 py-4 font-medium"><%= product.variantCount %></td>
                         <td class="px-4 py-4">
                             <div class="flex items-center space-x-2">
                                 <a href="/products/manage/<%= product.id %>" class="bg-indigo-500 hover:bg-indigo-600 text-white text-sm font-bold py-2 px-4 rounded-lg transition-transform hover:scale-105">Manage</a>
@@ -84,3 +84,8 @@
         modal.classList.add('hidden');
     }
 </script>
+<nav class="flex gap-4 my-4" aria-label="Halaman">
+    <% if (page > 1) { %><a href="?page=<%= page - 1 %>">← Sebelumnya</a><% } %>
+    <span>Halaman <%= page %></span>
+    <% if (hasMore) { %><a href="?page=<%= page + 1 %>">Berikutnya →</a><% } %>
+</nav>

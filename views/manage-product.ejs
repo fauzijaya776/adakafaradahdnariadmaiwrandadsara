@@ -35,9 +35,9 @@
                 <p class="text-sm text-gray-600">Stock: <span class="text-xs font-medium px-2.5 py-1 rounded-full <%= stockClass %>"><%= stockText %> (<%= stock %>)</span></p>
             </div>
                 <div class="flex items-center space-x-2 flex-shrink-0">
-                    <button onclick="openBulkPriceModal('<%= JSON.stringify(variant) %>')" class="bg-orange-400 hover:bg-orange-500 text-white text-xs font-semibold py-1 px-3 rounded-full">Bulk Price</button>
-                    <button onclick="openManageStockModal('<%= JSON.stringify(variant) %>')" class="bg-cyan-500 hover:bg-cyan-600 text-white text-xs font-semibold py-1 px-3 rounded-full">Manage Stock</button>
-                    <button onclick="openEditVariantModal('<%= JSON.stringify(variant) %>')" class="bg-gray-200 hover:bg-gray-300 text-gray-800 text-xs font-semibold py-1 px-3 rounded-full">Edit</button>
+                    <button data-variant="<%= JSON.stringify({ ...variant, stock:undefined }) %>" onclick="openBulkPriceModal(this.dataset.variant)" class="bg-orange-400 hover:bg-orange-500 text-white text-xs font-semibold py-1 px-3 rounded-full">Bulk Price</button>
+                    <button data-variant="<%= JSON.stringify(variant) %>" onclick="openManageStockModal(this.dataset.variant)" class="bg-cyan-500 hover:bg-cyan-600 text-white text-xs font-semibold py-1 px-3 rounded-full">Manage Stock</button>
+                    <button data-variant="<%= JSON.stringify({ ...variant, stock:undefined }) %>" onclick="openEditVariantModal(this.dataset.variant)" class="bg-gray-200 hover:bg-gray-300 text-gray-800 text-xs font-semibold py-1 px-3 rounded-full">Edit</button>
 
                     <a href="/products/variants/delete/<%= product.id %>/<%= variant.slug %>" onclick="return confirm('Anda yakin ingin menghapus varian ini?')" class="bg-red-500 hover:bg-red-600 text-white text-xs font-semibold py-1 px-3 rounded-full">Hapus</a>
                 </div>
@@ -64,6 +64,7 @@
         <div class="fixed inset-0 bg-black opacity-50" onclick="closeModal('manageStockModal')"></div>
         <div class="bg-white rounded-lg text-left overflow-hidden shadow-xl transform transition-all sm:max-w-lg sm:w-full">
             <form id="manageStockForm" method="POST">
+                <input type="hidden" id="stockVersion" name="stockVersion">
                 <div class="bg-white px-6 py-4"><div class="flex justify-between items-center"><h3 class="text-lg font-medium text-gray-900">Stock - <span id="stockVariantName" class="font-bold"></span></h3><span id="stockTotal" class="text-sm font-semibold"></span></div><hr class="my-3"><div class="mb-4"><label class="block text-sm font-medium text-gray-700">Current Stock</label><textarea id="current_stock" name="current_stock" rows="8" class="mt-1 block w-full rounded-md border-gray-300 shadow-sm font-mono text-sm"></textarea></div></div>
                 <div class="bg-gray-50 px-6 py-3 flex flex-row-reverse"><button type="submit" class="rounded-md px-4 py-2 bg-green-600 text-white hover:bg-green-700">Save Changes</button><button type="button" onclick="closeModal('manageStockModal')" class="rounded-md px-4 py-2 bg-white text-gray-700 hover:bg-gray-50 mr-3">Cancel</button></div>
             </form>
@@ -119,6 +120,7 @@
     function openManageStockModal(variantJson) {
         const variant = JSON.parse(variantJson);
         document.getElementById('manageStockForm').action = '/products/stock/update/<%= product.id %>/' + variant.slug;
+        document.getElementById('stockVersion').value = variant.stockVersion;
         document.getElementById('stockVariantName').innerText = variant.name;
         const stockList = Array.isArray(variant.stock) ? variant.stock.join('\n') : '';
         document.getElementById('current_stock').value = stockList;

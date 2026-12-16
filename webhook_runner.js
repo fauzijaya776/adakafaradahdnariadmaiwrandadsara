@@ -3,13 +3,13 @@ const crypto = require('node:crypto');
 const express = require('express');
 
 const PATH = '/telegram/update';
-const PRIMARY = 'https://adakafaradahdnariadmaiwrandadsara-1-bkyv.onrender.com';
 
 module.exports = function createWebhookRunner({ bot, app, origin, db, token, dataReady,
-    primary = PRIMARY, configuredSecret, onInterrupted }) {
+    primary, configuredSecret, onInterrupted, onIncident, onStall }) {
     const url = new URL(PATH, origin);
     if (url.protocol !== 'https:') throw Error('Webhook Telegram memerlukan HTTPS.');
-    const enabled = url.origin === new URL(primary).origin;
+    const enabled = !primary || url.origin === new URL(primary).origin;
+    let conflict = false;
     const botId = String(token).split(':')[0];
     const pending = new Map();
     const admissions = new WeakMap();
@@ -17,21 +17,44 @@ module.exports = function createWebhookRunner({ bot, app, origin, db, token, dat
     let indexed = false, lastDeliveryError = 0, lastChecked = 0;
     const receipts = () => db.collection('telegram_update_receipts');
 
-    async function loadSecret() {
-        if (configuredSecret) {
-            if (!/^[A-Za-z0-9_-]{32,256}$/.test(configuredSecret)) throw Error('TELEGRAM_WEBHOOK_SECRET harus 32–256 karakter alfanumerik, - atau _.');
-            return configuredSecret;
+    // Deterministic across cold starts, independent of MongoDB. Never send the bot token.
+    function loadSecret() {
+        if (!configuredSecret) return crypto.createHmac('sha256', token)
+            .update('telegram-webhook-v1:' + url.origin).digest('hex');
+        if (!/^[A-Za-z0-9_-]{32,256}$/.test(configuredSecret)) throw Error('Invalid TELEGRAM_WEBHOOK_SECRET');
+        return configuredSecret;
+    }
+
+    const started = Date.now();
+    let writeFailed = false, lastProgress = started, incidentAt = 0, lastAlert = 0;
+    let backlog = 0, backlogSince = 0, deliveryFailedAt = 0, watchdog, restarting = false;
+    function oldestAge() {
+        let oldest = Date.now();
+        for (const entry of pending.values()) oldest = Math.min(oldest, entry.started);
+        return Date.now() - oldest;
+    }
+    function healthy() {
+        return !stopped && !conflict && registered && dataReady() && !writeFailed &&
+            Date.now() - lastChecked < 150000 && oldestAge() < 30000 &&
+            (!backlogSince || Date.now() - backlogSince < 120000) &&
+            (!deliveryFailedAt || Date.now() - deliveryFailedAt > 60000);
+    }
+    function monitor() {
+        if (stopped || !enabled || conflict) return;
+        const now = Date.now();
+        if (healthy()) { incidentAt = 0; return; }
+        incidentAt ||= now;
+        if (now - incidentAt >= 120000 && (!lastAlert || now - lastAlert >= 1800000)) {
+            lastAlert = now;
+            Promise.resolve().then(() => onIncident?.(failure?.code || 'processing', backlog))
+                .catch(() => console.warn('[BOT] Notifikasi gangguan gagal'));
         }
-        if (db.readyState !== 1) throw Error('Menunggu database untuk memuat rahasia webhook.');
-        const config = db.collection('telegram_webhook_config');
-        const key = { _id: botId + '@' + url.origin };
-        try {
-            return (await config.findOneAndUpdate(key,
-                { $setOnInsert: { secret: crypto.randomBytes(32).toString('hex') } },
-                { upsert: true, returnDocument: 'after', includeResultMetadata: false })).secret;
-        } catch (err) {
-            if (err.code !== 11000) throw err;
-            return (await config.findOne(key)).secret;
+        // Do not start a second worker on a live payment. Drain and restart only on
+        // sustained lack of progress. Remote outages alone cannot trigger this.
+        if (!restarting && dataReady() && oldestAge() >= 300000 && now - lastProgress >= 300000) {
+            restarting = true;
+            console.error('[BOT] Antrean macet selama 5 menit');
+            onStall?.();
         }
     }
 
@@ -40,27 +63,47 @@ module.exports = function createWebhookRunner({ bot, app, origin, db, token, dat
             console.warn('[BOT] Standby: URL service berbeda dari URL production Telegram.');
             return;
         }
+        watchdog = setInterval(monitor, 10000);
+        watchdog.unref();
         let delay = 5000;
         while (!stopped) {
             try {
-                secret ||= await loadSecret();
+                secret ||= loadSecret();
                 bot.botInfo ||= await bot.telegram.callApi('getMe', {}, { signal: AbortSignal.timeout(20000) });
                 if (stopped) return;
-                const info = registered && await bot.telegram.getWebhookInfo();
+                const info = await bot.telegram.getWebhookInfo();
+                // Without an explicit production URL never take a bot from another deployment.
+                conflict = Boolean(!primary && info.url && info.url !== url.href);
+                if (conflict) throw Object.assign(Error('Webhook owned by another service'), { code:'WEBHOOK_CONFLICT' });
+                backlog = Number(info.pending_update_count) || 0;
+                if (!backlog || lastProgress > backlogSince && backlogSince > 0) backlogSince = 0;
+                else backlogSince ||= Date.now();
+                if (info.last_error_date > lastDeliveryError) {
+                    deliveryFailedAt = info.last_error_date * 1000;
+                    if (Date.now() - deliveryFailedAt < 60000) failure = { code:'DELIVERY', at:deliveryFailedAt };
+                }
                 if (stopped) return;
                 // Telegram can still point to this URL with an obsolete secret after a deploy.
                 // Re-register once per new authorization failure, preserving pending updates.
                 const denied = info && info.last_error_date > lastDeliveryError &&
                     /\b(401|403|404)\b/.test(info.last_error_message || '');
-                if (!info || info.url !== url.href || denied) {
+                if (!registered || info.url !== url.href || denied) {
                     await bot.telegram.setWebhook(url.href, {
                         secret_token: secret, max_connections: 8, drop_pending_updates: false,
                     });
-                    if (denied) lastDeliveryError = info.last_error_date;
                     console.log('[BOT] Webhook Telegram terdaftar di ' + url.origin);
                 }
+                lastDeliveryError = Math.max(lastDeliveryError, info.last_error_date || 0);
                 lastChecked = Date.now();
                 registered = true;
+                if (writeFailed && dataReady()) {
+                    // Only a successful write can clear a storage incident after an idle period.
+                    try {
+                        await receipts().updateOne({ _id:'probe:' + botId },
+                            { $set:{ expiresAt:new Date(Date.now() + 3600000) } }, { upsert:true, timeoutMS:5000 });
+                        writeFailed = false;
+                    } catch { failure = { code:'RECEIPT_WRITE', at:Date.now() }; }
+                }
                 delay = 5000;
             } catch (err) {
                 registered = false;
@@ -88,7 +131,7 @@ module.exports = function createWebhookRunner({ bot, app, origin, db, token, dat
         }
     }
     app.post(PATH, (req, res, next) => {
-        if (stopped || !enabled || !secret || !bot.botInfo) return res.sendStatus(503);
+        if (stopped || !enabled || conflict || !secret || !bot.botInfo || !lastChecked) return res.sendStatus(503);
         const supplied = Buffer.from(req.get('X-Telegram-Bot-Api-Secret-Token') || '');
         const expected = Buffer.from(secret);
         if (supplied.length !== expected.length || !crypto.timingSafeEqual(supplied, expected)) return res.sendStatus(403);
@@ -99,21 +142,34 @@ module.exports = function createWebhookRunner({ bot, app, origin, db, token, dat
         const id = update.update_id;
         if (!pending.has(id)) {
             if (pending.size >= 48) return res.sendStatus(503);
-            pending.set(id, processUpdate(update).finally(() => pending.delete(id)));
+            const entry = { started:Date.now() };
+            entry.task = processUpdate(update).then(ok => {
+                if (ok) { lastProgress = Date.now(); deliveryFailedAt = 0; }
+                else deliveryFailedAt = Date.now();
+                return ok;
+            }).catch(() => false).finally(() => pending.delete(id));
+            pending.set(id, entry);
         }
-        try { res.sendStatus(await pending.get(id) ? 200 : 503); }
-        catch { res.sendStatus(503); }
+        // Bound the HTTP request only. Retries join the original task until it settles.
+        let deadline;
+        try {
+            const ok = await Promise.race([pending.get(id).task, new Promise(resolve => {
+                deadline = setTimeout(() => resolve(false), 20000);
+            })]);
+            res.sendStatus(ok ? 200 : 503);
+        } finally { clearTimeout(deadline); }
     });
 
     return {
-        mode: enabled ? 'webhook' : 'standby',
+        get mode() { return enabled && !conflict ? 'webhook' : 'standby'; },
+        stats: () => ({ pending:pending.size, oldestMs:oldestAge(), backlog, writeFailed }),
         start() { return task ||= supervise(); },
         stop() {
-            stopped = true; clearTimeout(timer); wake?.();
+            stopped = true; clearInterval(watchdog); clearTimeout(timer); wake?.();
             // Leave the registration intact so the next inbound message can wake Render.
         },
         isAlive: () => !stopped,
-        isHealthy: () => !stopped && registered && Date.now() - lastChecked < 150000,
+        isHealthy: healthy,
         lastFailure: () => failure,
         track(update, work) {
             const admission = admissions.get(update);
@@ -122,11 +178,31 @@ module.exports = function createWebhookRunner({ bot, app, origin, db, token, dat
         async once(update, next) {
             const admission = admissions.get(update);
             if (!admission) throw Error('Update di luar route webhook.');
-            // When data is unavailable only the maintenance/status handlers may run.
-            if (!dataReady()) return next();
+            // During cold start let Telegram retry. Never run a checkout without a durable claim.
+            if (!dataReady() || writeFailed) {
+                if (/^\/botstatus(?:@\w+)?$/.test(update.message?.text || '')) {
+                    try { await next(); }
+                    catch (error) { admission.retry = true; throw error; }
+                    return;
+                }
+            }
+            if (!dataReady()) {
+                // No delayed purchase execution. Safe menu commands can be retried on wake.
+                if (Date.now() - started < 15000 || /^\/(start|stock|caraorder)(?:@\w+)?(?: |$)/.test(update.message?.text || '')) {
+                    admission.retry = true;
+                    return;
+                }
+                try {
+                    const notice = 'Database sedang dipulihkan. Coba lagi nanti. Jika sudah bayar, jangan bayar ulang.';
+                    if (update.callback_query) await bot.telegram.answerCbQuery(update.callback_query.id, notice, { show_alert:true });
+                    else if (update.message?.chat?.type === 'private') await bot.telegram.sendMessage(update.message.chat.id, notice);
+                } catch { admission.retry = true; }
+                return;
+            }
+            let storing = true;
             try {
                 if (!indexed) {
-                    await receipts().createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 });
+                    await receipts().createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0, timeoutMS:10000 });
                     indexed = true;
                 }
                 const key = botId + ':' + update.update_id;
@@ -137,34 +213,40 @@ module.exports = function createWebhookRunner({ bot, app, origin, db, token, dat
                 const claim = { token, state: 'running', leaseUntil: new Date(now + 90000) };
                 try {
                     await receipts().insertOne({ _id: key, ...claim, expiresAt: new Date(now + 2 * 86400000) },
-                        { writeConcern: { w: 'majority' } });
+                        { writeConcern: { w: 'majority' }, timeoutMS:10000 });
                 } catch (error) {
                     if (error.code !== 11000) throw error;
-                    const prior = await receipts().findOne({ _id: key });
+                    const prior = await receipts().findOne({ _id:key }, { timeoutMS:5000 });
                     // Old receipts have no state. Their effects cannot be replayed safely.
                     if (prior && (!prior.state || prior.state === 'done')) return;
                     if (!prior || prior.leaseUntil > new Date()) { admission.retry = true; return; }
                     const reclaimed = await receipts().updateOne({ _id: key, token: prior.token, state: 'running' },
-                        { $set: claim });
+                        { $set: claim }, { timeoutMS:5000 });
                     if (!reclaimed.matchedCount) { admission.retry = true; return; }
                     if (!readOnly) {
                         // A checkout or admin action may have committed before the crash.
                         // Notify the sender instead of executing that operation again.
                         if (!onInterrupted) throw Error('No interruption handler');
                         await onInterrupted(update);
-                        await receipts().updateOne({ _id: key, token }, { $set: { state: 'done' } });
+                        await receipts().updateOne({ _id: key, token }, { $set: { state: 'done' } }, { timeoutMS:5000 });
                         return;
                     }
                 }
+                writeFailed = false;
+                storing = false;
                 try {
                     await next();
                 } catch (error) {
-                    if (readOnly) await receipts().deleteOne({ _id: key, token });
+                    if (readOnly) await receipts().deleteOne({ _id: key, token }, { timeoutMS:5000 });
                     admission.retry = true;
                     throw error;
                 }
-                await receipts().updateOne({ _id: key, token }, { $set: { state: 'done' } });
+                storing = true;
+                await receipts().updateOne({ _id: key, token }, { $set: { state: 'done' } }, { timeoutMS:5000 });
+                writeFailed = false;
             } catch (err) {
+                if (storing) writeFailed = true;
+                failure = { code:storing ? 'RECEIPT_WRITE' : 'HANDLER', at:Date.now() };
                 admission.retry = true;
                 throw err;
             }

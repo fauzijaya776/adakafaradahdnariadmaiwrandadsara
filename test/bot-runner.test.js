@@ -121,7 +121,7 @@ for (const pendingMethod of ['getMe', 'deleteWebhook']) {
     });
 }
 
-test('Render health stays live during dependency recovery; readiness reports the outage', () => {
+test('health and readiness report dependency outages while the process remains alive', () => {
     let handler;
     const context = {
         app: { get: (paths, fn) => { assert.equal(JSON.stringify(paths), '["/health","/ping"]'); handler = fn; } },
@@ -142,9 +142,9 @@ test('Render health stays live during dependency recovery; readiness reports the
     assert.equal(request().status, 503);
     delete context.botRunner.mode;
     context.botRunner.isHealthy = () => false;
-    assert.equal(request().status, 200);
+    assert.equal(request().status, 503);
     context.botRunner.isHealthy = () => true; context.mongoose.connection.readyState = 0;
-    assert.equal(request().status, 200);
+    assert.equal(request().status, 503);
     context.botRunner.isAlive = () => false;
     assert.equal(request().status, 503);
     context.botRunner.isAlive = () => true;

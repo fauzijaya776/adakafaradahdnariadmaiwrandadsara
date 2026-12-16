@@ -114,6 +114,12 @@ const botRunner = process.env.RENDER_EXTERNAL_URL
     ? require('./webhook_runner')({ bot, app, origin: process.env.RENDER_EXTERNAL_URL,
         primary: process.env.TELEGRAM_PRODUCTION_URL || undefined, token: process.env.BOT_TOKEN,
         configuredSecret: process.env.TELEGRAM_WEBHOOK_SECRET, db: mongoose.connection,
+        onIncident: async (code, backlog) => {
+            const message = '⚠️ Bot mengalami gangguan lebih dari 2 menit. Kode ' + code +
+                '. Antrean Telegram ' + backlog + '. Cek /botstatus dan log Render.';
+            await Promise.allSettled(ownerIdList().map(id => bot.telegram.sendMessage(id, message)));
+        },
+        onStall: () => shutdown('stalled', 1),
         onInterrupted: async update => {
             const chat = update.message?.chat || update.callback_query?.message?.chat;
             if (chat?.type === 'private') await bot.telegram.sendMessage(chat.id,
@@ -164,7 +170,8 @@ bot.command('botstatus', async ctx => {
     if (!ownerIdList().includes(String(ctx.from.id))) return;
     const stats = updateGuard.stats();
     const failure = botRunner.lastFailure();
-    await ctx.reply(`Status bot\nCommit: ${String(process.env.RENDER_GIT_COMMIT || 'lokal').slice(0, 7)}\nPanel web: ${panelStatus}\nTelegram (${botRunner.mode || 'polling'}): ${botRunner.isHealthy() ? 'aktif' : 'memulihkan koneksi'}\nError koneksi terakhir: ${failure ? `${failure.code} (${new Date(failure.at).toISOString()})` : '-'}\nDatabase: ${mongoose.connection.readyState === 1 ? 'terhubung' : 'belum terhubung'}\nPembayaran siap: ${agpReady}\nRAM RSS: ${Math.round(process.memoryUsage().rss / 1048576)} MB\nPekerjaan aktif: ${stats.active}\nAntrean: ${stats.queued}\nUpdate dibatasi sejak restart: ${stats.dropped}\nUptime: ${Math.floor(process.uptime())} detik`);
+    const web = botRunner.stats?.();
+    await ctx.reply(`Status bot\nCommit: ${String(process.env.RENDER_GIT_COMMIT || 'lokal').slice(0, 7)}\nPanel web: ${panelStatus}\nTelegram (${botRunner.mode || 'polling'}): ${botRunner.isHealthy() ? 'aktif' : 'memulihkan koneksi'}\nError koneksi terakhir: ${failure ? `${failure.code} (${new Date(failure.at).toISOString()})` : '-'}\nDatabase: ${mongoose.connection.readyState === 1 ? 'terhubung' : 'belum terhubung'}\nPembayaran siap: ${agpReady}\nRAM RSS: ${Math.round(process.memoryUsage().rss / 1048576)} MB\nPekerjaan aktif: ${stats.active}\nAntrean: ${stats.queued}\nUpdate dibatasi sejak restart: ${stats.dropped}\nWebhook tertunda: ${web?.backlog ?? "-"} | Terlama: ${Math.floor((web?.oldestMs || 0)/1000)} detik\nUptime: ${Math.floor(process.uptime())} detik`);
 });
 bot.use(async (ctx, next) => {
     if (agpReady && mongoose.connection.readyState === 1) return next();
@@ -573,6 +580,7 @@ const upload = multer({ storage, limits: { fileSize: 10 * 1024 * 1024 } });
 app.set('view engine', 'ejs');
 app.set('views', path.join(__dirname, 'views'));
 
+app.use('/products/stock/update', bodyParser.urlencoded({ extended:false, limit:'2mb' }));
 app.use(bodyParser.urlencoded({ extended: true }));
 // verify: simpan body mentah untuk validasi tanda tangan webhook QRIN (HMAC atas raw body).
 app.use(bodyParser.json({ verify: (req, res, buf) => { req.rawBody = buf; } }));
@@ -688,6 +696,8 @@ app.get('/products/variants/delete/:id/:slug', authMiddleware, async (req, res) 
     }
 });
 // --- Rute Utama Admin Panel ---
+const panel = require('./panel_data');
+const panelRoute = handler => (req, res, next) => handler(req, res).catch(next);
 
 app.get('/', authMiddleware, async (req, res) => {
     try {
@@ -700,15 +710,8 @@ app.get('/', authMiddleware, async (req, res) => {
             .limit(5)
             .select('amount paidAt productName variantName customerInfo')
             .lean();
-        const products = await Product.find({});
-        
-        // HAPUS ATAU BERI KOMENTAR BARIS INI
-        // const totalRevenue = paidOrders.reduce((sum, order) => sum + (order.amount || 0), 0);
-
-        // TAMBAHKAN LOGIKA BARU UNTUK MENGAMBIL SALDO
+        const totalStock = await panel.countStock(Product);
         const linkquBalance = await linkqu.checkBalance();
-
-        const totalStock = products.flatMap(p => p.variants).reduce((sum, v) => sum + (v.stock?.length || 0), 0);
         const recentTransactions = paidOrders;
         
         // UBAH CARA ANDA MENGIRIM DATA KE VIEW
@@ -729,16 +732,16 @@ app.get('/', authMiddleware, async (req, res) => {
     }
 });
 
-app.get('/products', authMiddleware, async (req, res) => {
-    const products = await Product.find({}).lean();
-    products.forEach(p => {
-        p.totalStock = p.variants.reduce((sum, v) => sum + (v.stock?.length || 0), 0);
-    });
+app.get('/products', authMiddleware, panelRoute(async (req, res) => {
+    const page = panel.pageOf(req.query.page);
+    const rows = await panel.listProducts(Product, page);
+    const hasMore = rows.length > panel.pageSize;
+    const products = rows.slice(0, panel.pageSize);
     res.render('layout', {
         page: 'products',
-        body: await ejs.renderFile(path.join(__dirname, 'views/products.ejs'), { products, error: req.query.error, locals: { error: req.query.error } })
+        body: await ejs.renderFile(path.join(__dirname, 'views/products.ejs'), { page, hasMore, products, error: req.query.error, locals: { error: req.query.error } })
     });
-});
+}));
 
 app.post('/products/add', authMiddleware, async (req, res) => {
     try {
@@ -753,20 +756,15 @@ app.post('/products/add', authMiddleware, async (req, res) => {
     }
 });
 
-app.get('/products/manage/:id', authMiddleware, async (req, res) => {
-    const product = await Product.findOne({ id: req.params.id }).lean();
+app.get('/products/manage/:id', authMiddleware, panelRoute(async (req, res) => {
+    const product = await Product.findOne({ id:req.params.id }).select('-variants.reserved_stock').lean();
     if (!product) return res.status(404).send('Product not found');
-    // Simpan salinan stok SAAT halaman dibuka -> saat disimpan, hanya PERUBAHAN yang
-    // diterapkan (akun yang terjual selama halaman terbuka tidak balik ke stok).
-    req.session.stockSnap = req.session.stockSnap || {};
-    for (const v of product.variants || []) {
-        req.session.stockSnap[`${product.id}|${v.slug}`] = Array.isArray(v.stock) ? v.stock : [];
-    }
+    for (const variant of product.variants || []) variant.stockVersion = panel.version(variant.stock || []);
     res.render('layout', {
         page: 'products',
         body: await ejs.renderFile(path.join(__dirname, 'views/manage-product.ejs'), { product })
     });
-});
+}));
 
 app.post('/products/edit/:id', authMiddleware, async (req, res) => {
     await Product.updateOne({ id: req.params.id }, { $set: { name: req.body.name, description: req.body.description } });
@@ -799,28 +797,11 @@ app.get('/products/variants/delete/:id/:slug', authMiddleware, async (req, res) 
     res.redirect(`/products/manage/${req.params.id}`);
 });
 
-app.post('/products/stock/update/:id/:slug', authMiddleware, async (req, res) => {
-    const key = `${req.params.id}|${req.params.slug}`;
-    const snap = req.session.stockSnap && req.session.stockSnap[key];
-    if (!Array.isArray(snap)) {
-        return res.status(409).send('Halaman stok sudah kedaluwarsa. Kembali, muat ulang halaman produk, lalu simpan lagi.');
-    }
-    const submitted = String(req.body.current_stock || '').split(/\r?\n/).filter(line => line.trim() !== '');
-    // Hitung selisih (dengan memperhatikan duplikat) antara salinan awal & isi form.
-    const count = (arr) => arr.reduce((m, x) => m.set(x, (m.get(x) || 0) + 1), new Map());
-    const before = count(snap);
-    const after = count(submitted);
-    const removed = [];
-    const added = [];
-    for (const [item, n] of before) if ((after.get(item) || 0) < n) removed.push(item);
-    for (const [item, n] of after) for (let i = (before.get(item) || 0); i < n; i++) added.push(item);
-    const filter = { id: req.params.id, "variants.slug": req.params.slug };
-    if (removed.length) await Product.updateOne(filter, { $pull: { "variants.$.stock": { $in: removed } } });
-    if (added.length) await Product.updateOne(filter, { $push: { "variants.$.stock": { $each: added } } });
-    delete req.session.stockSnap[key];
-    console.log(`[PANEL] Stok ${key}: +${added.length} / -${removed.length} (perubahan saja, stok terbaru tidak ditimpa).`);
-    res.redirect(`/products/manage/${req.params.id}`);
-});
+app.post('/products/stock/update/:id/:slug', authMiddleware, panelRoute(async (req, res) => {
+    const saved = await panel.saveStock(Product, req.params.id, req.params.slug, req.body);
+    if (!saved) return res.status(409).send('Stok berubah, duplikat, atau sedang dipesan. Muat ulang produk sebelum menyimpan.');
+    res.redirect('/products/manage/' + encodeURIComponent(req.params.id));
+}));
 
 app.post('/products/variants/bulk/:id/:slug', authMiddleware, async (req, res) => {
     const { min_quantity, price_per_item } = req.body;
@@ -833,13 +814,16 @@ app.post('/products/variants/bulk/:id/:slug', authMiddleware, async (req, res) =
     res.redirect(`/products/manage/${req.params.id}`);
 });
 
-app.get('/users', authMiddleware, async (req, res) => {
-    const users = await User.find({}).lean();
+app.get('/users', authMiddleware, panelRoute(async (req, res) => {
+    const page = panel.pageOf(req.query.page);
+    const rows = await User.find({}, 'id username totalSpent').sort({ _id:1 }).skip((page-1)*panel.pageSize).limit(panel.pageSize+1).lean();
+    const hasMore = rows.length > panel.pageSize;
+    const users = rows.slice(0, panel.pageSize);
     res.render('layout', {
         page: 'users',
-        body: await ejs.renderFile(path.join(__dirname, 'views/users.ejs'), { users })
+        body: await ejs.renderFile(path.join(__dirname, 'views/users.ejs'), { page, hasMore, users })
     });
-});
+}));
 
 app.get('/broadcast', authMiddleware, async (req, res) => {
     const job = await broadcastCollection().findOne({ _id: broadcastKey },
@@ -2577,14 +2561,14 @@ app.post('/autogopay/callback', async (req, res) => {
 //   https://DOMAIN-ANDA/callback   ATAU   https://DOMAIN-ANDA/qrin/callback
 // (kedua path ditangani agar cocok dengan apa pun yang Anda isi di dashboard).
 // Tanda tangan: header X-Callback-Signature = HMAC-SHA256(raw body, QRIN_TOKEN).
-// Health check publik (tanpa login) untuk Render + keep-alive pinger
-// (mis. UptimeRobot ping tiap ~10 menit agar Render Free tidak tidur).
+// Use /live for process supervision. /health and /ready measure service readiness.
+app.get('/live', (req, res) => res.sendStatus(botRunner.isAlive() ? 200 : 503));
 app.get(['/health', '/ping'], (req, res) => {
-    const healthy = botRunner.mode !== 'standby' && botRunner.isAlive();
+    const healthy = botRunner.mode !== 'standby' && botRunner.isAlive() &&
+        agpReady && mongoose.connection.readyState === 1 && botRunner.isHealthy();
     res.set('Cache-Control', 'no-store');
     res.status(healthy ? 200 : 503).send(healthy ? 'OK' : 'NOT READY');
 });
-// Readiness is for monitoring; Render uses /health so retries/rolling deploys can finish.
 app.get('/ready', (req, res) => {
     const ready = agpReady && mongoose.connection.readyState === 1 && botRunner.isHealthy();
     res.set('X-Bot-Transport', botRunner.mode || 'polling');
@@ -3514,7 +3498,12 @@ bot.command('preview', async (ctx) => {
 
     // Tanpa argumen: ambil stok pertama yang tersedia (produk apa pun).
     try {
-        const products = await Product.find().lean();
+        const products = await Product.aggregate([
+            { $match: { 'variants.stock.0': { $exists:true } } },
+            { $limit:1 },
+            { $project:{ name:1, variants:{ $map:{ input:'$variants', as:'v',
+                in:{ name:'$$v.name', stock:{ $slice:[{ $ifNull:['$$v.stock', []] }, 1] } } } } } },
+        ]);
         for (const product of products) {
             for (const variant of product.variants || []) {
                 const stock = variant.stock || [];
@@ -3664,7 +3653,7 @@ process.on('uncaughtException', (err) => {
 });
 
 let shuttingDown = false;
-function shutdown(signal) {
+function shutdown(signal, exitCode = 0) {
     if (shuttingDown) return;
     shuttingDown = true;
     broadcasts.stop();
@@ -3673,7 +3662,7 @@ function shutdown(signal) {
     botRunner.stop(signal);
     httpServer.close();
     // Leave time for in-flight handlers before Render's forced termination.
-    setTimeout(() => process.exit(0), 25000).unref();
+    setTimeout(() => process.exit(exitCode), 25000).unref();
 }
 process.once('SIGINT', () => shutdown('SIGINT'));
 process.once('SIGTERM', () => shutdown('SIGTERM'));

@@ -11,13 +11,13 @@ const secret = 'a'.repeat(64);
 const flush = () => new Promise(resolve => setImmediate(resolve));
 
 async function fixture(t, { execute = async () => {}, seen = new Map(), failReceipt = false,
-    configuredSecret = secret, renderOrigin = origin, text = '/start', onInterrupted, webhookError = {}, primary = origin, dataReady = () => true, onIncident, onStall } = {}) {
+    configuredSecret = secret, renderOrigin = origin, text = '/start', onInterrupted, webhookError = {}, primary = origin, dataReady = () => true, onIncident, onStall, setHook = () => true } = {}) {
     const app = express();
     const bot = new Telegraf('123:test'); const calls = [];
     bot.telegram.callApi = async (method, payload) => {
         calls.push({ method, payload });
         if (method === 'getMe') return { id: 123, first_name: 'Test', username: 'test_bot', is_bot: true };
-        if (method === 'setWebhook') return true;
+        if (method === 'setWebhook') return setHook();
         if (method === 'getWebhookInfo') return { url: origin + '/telegram/update', ...webhookError };
         assert.fail('unexpected Telegram method ' + method);
     };
@@ -209,4 +209,42 @@ test('a failed maintenance response does not acknowledge the request',async t=>{
     t.mock.timers.tick(20000);
     assert.equal((await h.post(101)).status,503);
     assert.equal(executed,false);
+});
+
+test('matching webhook accepts authenticated updates during registration backoff', async t => {
+    t.mock.timers.enable({apis:['setTimeout']});
+    let processed = 0;
+    const h = await fixture(t, {execute: () => { processed++; }, setHook: () => {
+        throw Object.assign(Error('limited'), {code:429, response:{parameters:{retry_after:30}}});
+    }});
+    const attempts = () => h.calls.filter(x => x.method === 'setWebhook').length;
+    assert.equal((await h.post(130, 'wrong')).status, 403);
+    assert.equal(h.runner.stats().rejected, 1);
+    assert.equal((await h.post(130)).status, 200);
+    assert.equal(processed, 1);
+    t.mock.timers.tick(29999); await flush();
+    assert.equal(attempts(), 1);
+    t.mock.timers.tick(1); await flush();
+    assert.equal(attempts(), 2);
+});
+
+test('monitor stays private and reports outages without exposing URL parameters', async () => {
+    const replies = [];
+    let command;
+    const monitor = require('../service_monitor')({
+        runner:{isHealthy:()=>false, lastFailure:()=>null},
+        queue:{stats:()=>({active:1,queued:3})}, owners:()=>['1'], databaseReady:()=>false,
+        env:{RENDER_EXTERNAL_URL:'https://example.org/path?secret=hidden'},
+    });
+    monitor.attach({command:(names,fn)=>{assert.deepEqual(names,['monitor','ping']); command=fn;}});
+    monitor.loginFailure(); monitor.loginFailure(true);
+    const send = (id,type) => command({chat:{type}, from:{id}, reply:async text=>replies.push(text)});
+    await send(2,'private'); await send(1,'group');
+    assert.equal(replies.length,0);
+    await send(1,'private'); await send(1,'private');
+    assert.equal(replies.length,1);
+    assert.match(replies[0],/example.org\/ready/);
+    assert.doesNotMatch(replies[0],/hidden/);
+    assert.match(replies[0],/Database • pemulihan/);
+    assert.match(replies[0],/Login gagal 1 • dibatasi 1/);
 });

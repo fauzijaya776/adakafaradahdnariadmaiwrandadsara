@@ -156,6 +156,11 @@ const updateGuard = require('./update_guard')({
     isOwner: ctx => ownerIdList().includes(String(ctx.from?.id)),
     onError: (error, ctx) => bot.handleError(error, ctx),
 });
+const serviceMonitor = require('./service_monitor')({
+    runner: botRunner, owners: ownerIdList, queue: updateGuard,
+    databaseReady: () => agpReady && mongoose.connection.readyState === 1,
+});
+serviceMonitor.attach(bot);
 bot.use((ctx, next) => {
     protectTelegram(ctx.telegram);
     const work = updateGuard.dispatch(ctx, botRunner.once ? () => botRunner.once(ctx.update, next) : next);
@@ -167,7 +172,7 @@ testimoni.attach(bot);
 
 // This diagnostic must work even when database initialization cannot finish.
 bot.command('botstatus', async ctx => {
-    if (!ownerIdList().includes(String(ctx.from.id))) return;
+    if (ctx.chat?.type !== 'private' || !ownerIdList().includes(String(ctx.from.id))) return;
     const stats = updateGuard.stats();
     const failure = botRunner.lastFailure();
     const web = botRunner.stats?.();
@@ -640,25 +645,25 @@ app.post('/login', (req, res) => {
     const now = Date.now();
     const rec = loginFails.get(ip);
     if (rec && rec.count >= 5 && now - rec.first < 15 * 60 * 1000) {
+        serviceMonitor.loginFailure(true);
         return res.redirect('/login?error=' + encodeURIComponent('Terlalu banyak percobaan. Coba lagi 15 menit lagi.'));
     }
     const { username, password } = req.body;
     if (safeEqual(username, ADMIN_USERNAME) && safeEqual(password, ADMIN_PASSWORD)) {
         loginFails.delete(ip);
         req.session.regenerate(error => {
-            if (error) return res.status(503).send('Sesi login belum tersedia.');
+            if (error || !req.session) return res.status(503).send('Sesi login belum tersedia.');
             req.session.loggedin = true;
             req.session.user = { username: String(username) };
             res.redirect('/');
         });
     } else {
-        if (!rec || now - rec.first >= 15 * 60 * 1000) loginFails.set(ip, { count: 1, first: now });
-        else rec.count += 1;
-        if (loginFails.size > 5000) {
-            // buang catatan yang sudah lewat 15 menit saja (bukan semuanya)
-            for (const [k, v] of loginFails) if (now - v.first >= 15 * 60 * 1000) loginFails.delete(k);
-            while (loginFails.size > 5000) loginFails.delete(loginFails.keys().next().value);
-        }
+        serviceMonitor.loginFailure();
+        if (!rec || now - rec.first >= 15 * 60 * 1000) {
+            loginFails.delete(ip);
+            if (loginFails.size >= 5000) loginFails.delete(loginFails.keys().next().value);
+            loginFails.set(ip, { count: 1, first: now });
+        } else rec.count++;
         res.redirect('/login?error=Invalid username or password');
     }
 });
@@ -2561,13 +2566,14 @@ app.post('/autogopay/callback', async (req, res) => {
 //   https://DOMAIN-ANDA/callback   ATAU   https://DOMAIN-ANDA/qrin/callback
 // (kedua path ditangani agar cocok dengan apa pun yang Anda isi di dashboard).
 // Tanda tangan: header X-Callback-Signature = HMAC-SHA256(raw body, QRIN_TOKEN).
-// Use /live for process supervision. /health and /ready measure service readiness.
+// /health is also used by older Render deployments. Only /ready depends on external services.
 app.get('/live', (req, res) => res.sendStatus(botRunner.isAlive() ? 200 : 503));
 app.get(['/health', '/ping'], (req, res) => {
-    const healthy = botRunner.mode !== 'standby' && botRunner.isAlive() &&
-        agpReady && mongoose.connection.readyState === 1 && botRunner.isHealthy();
+    const alive = botRunner.isAlive();
+    const ready = alive && botRunner.mode !== 'standby' && agpReady &&
+        mongoose.connection.readyState === 1 && botRunner.isHealthy();
     res.set('Cache-Control', 'no-store');
-    res.status(healthy ? 200 : 503).send(healthy ? 'OK' : 'NOT READY');
+    res.status(alive ? 200 : 503).send(!alive ? 'STOPPING' : ready ? 'OK' : 'RECOVERING');
 });
 app.get('/ready', (req, res) => {
     const ready = agpReady && mongoose.connection.readyState === 1 && botRunner.isHealthy();

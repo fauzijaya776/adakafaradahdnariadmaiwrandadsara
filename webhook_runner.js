@@ -9,7 +9,8 @@ module.exports = function createWebhookRunner({ bot, app, origin, db, token, dat
     const url = new URL(PATH, origin);
     if (url.protocol !== 'https:') throw Error('Webhook Telegram memerlukan HTTPS.');
     const enabled = !primary || url.origin === new URL(primary).origin;
-    let conflict = false;
+    let conflict = false, rejected = 0, timeouts = 0, configured = false;
+    let retryAfter = 0;
     const botId = String(token).split(':')[0];
     const pending = new Map();
     const admissions = new WeakMap();
@@ -40,7 +41,7 @@ module.exports = function createWebhookRunner({ bot, app, origin, db, token, dat
             (!deliveryFailedAt || Date.now() - deliveryFailedAt > 60000);
     }
     function monitor() {
-        if (stopped || !enabled || conflict) return;
+        if (stopped || !enabled) return;
         const now = Date.now();
         if (healthy()) { incidentAt = 0; return; }
         incidentAt ||= now;
@@ -87,10 +88,15 @@ module.exports = function createWebhookRunner({ bot, app, origin, db, token, dat
                 // Re-register once per new authorization failure, preserving pending updates.
                 const denied = info && info.last_error_date > lastDeliveryError &&
                     /\b(401|403|404)\b/.test(info.last_error_message || '');
-                if (!registered || info.url !== url.href || denied) {
+                // A matching registration can still receive authenticated requests
+                // during a transient setWebhook failure on cold start.
+                if (info.url === url.href) lastChecked = Date.now();
+                if (!configured || info.url !== url.href || denied) {
+                    configured = false;
                     await bot.telegram.setWebhook(url.href, {
                         secret_token: secret, max_connections: 8, drop_pending_updates: false,
                     });
+                    configured = true;
                     console.log('[BOT] Webhook Telegram terdaftar di ' + url.origin);
                 }
                 lastDeliveryError = Math.max(lastDeliveryError, info.last_error_date || 0);
@@ -107,6 +113,8 @@ module.exports = function createWebhookRunner({ bot, app, origin, db, token, dat
                 delay = 5000;
             } catch (err) {
                 registered = false;
+                const seconds = Number(err.response?.parameters?.retry_after || err.parameters?.retry_after);
+                if (Number.isSafeInteger(seconds) && seconds > 0) retryAfter = Math.min(seconds, 86400) * 1000;
                 failure = { code: String(err.code || err.name || 'Error'), at: Date.now() };
                 // TelegramError can contain the setWebhook payload, including the secret.
                 console.warn('[BOT] Webhook belum siap; mencoba kembali.', failure.code);
@@ -114,7 +122,8 @@ module.exports = function createWebhookRunner({ bot, app, origin, db, token, dat
             if (stopped) return;
             await new Promise(resolve => {
                 wake = resolve;
-                timer = setTimeout(resolve, registered ? 60000 : delay);
+                timer = setTimeout(resolve, registered ? 60000 : Math.max(delay, retryAfter));
+                retryAfter = 0;
             });
             if (!registered) delay = Math.min(delay * 2, 60000);
         }
@@ -134,7 +143,11 @@ module.exports = function createWebhookRunner({ bot, app, origin, db, token, dat
         if (stopped || !enabled || conflict || !secret || !bot.botInfo || !lastChecked) return res.sendStatus(503);
         const supplied = Buffer.from(req.get('X-Telegram-Bot-Api-Secret-Token') || '');
         const expected = Buffer.from(secret);
-        if (supplied.length !== expected.length || !crypto.timingSafeEqual(supplied, expected)) return res.sendStatus(403);
+        if (supplied.length !== expected.length || !crypto.timingSafeEqual(supplied, expected)) {
+            rejected++;
+            if (rejected === 1 || rejected % 1000 === 0) console.warn('[BOT] Webhook ditolak sejak startup', rejected);
+            return res.sendStatus(403);
+        }
         next();
     }, express.json({ limit: '1mb' }), async (req, res) => {
         const update = req.body;
@@ -154,7 +167,10 @@ module.exports = function createWebhookRunner({ bot, app, origin, db, token, dat
         let deadline;
         try {
             const ok = await Promise.race([pending.get(id).task, new Promise(resolve => {
-                deadline = setTimeout(() => resolve(false), 20000);
+                deadline = setTimeout(() => {
+                    timeouts++;
+                    resolve(false);
+                }, 20000);
             })]);
             res.sendStatus(ok ? 200 : 503);
         } finally { clearTimeout(deadline); }
@@ -162,7 +178,7 @@ module.exports = function createWebhookRunner({ bot, app, origin, db, token, dat
 
     return {
         get mode() { return enabled && !conflict ? 'webhook' : 'standby'; },
-        stats: () => ({ pending:pending.size, oldestMs:oldestAge(), backlog, writeFailed }),
+        stats: () => ({ pending:pending.size, oldestMs:oldestAge(), backlog, writeFailed, rejected, timeouts }),
         start() { return task ||= supervise(); },
         stop() {
             stopped = true; clearInterval(watchdog); clearTimeout(timer); wake?.();
@@ -188,7 +204,7 @@ module.exports = function createWebhookRunner({ bot, app, origin, db, token, dat
             }
             if (!dataReady()) {
                 // No delayed purchase execution. Safe menu commands can be retried on wake.
-                if (Date.now() - started < 15000 || /^\/(start|stock|caraorder)(?:@\w+)?(?: |$)/.test(update.message?.text || '')) {
+                if (Date.now() - started < 15000) {
                     admission.retry = true;
                     return;
                 }

@@ -34,8 +34,9 @@ test('only owners can request diagnostic data, including during a database outag
     };
     const start = source.indexOf("bot.command('botstatus'");
     vm.runInNewContext(source.slice(start, source.indexOf('\n});', start) + 4), context);
-    await handler({ from: { id: 2 }, reply: async text => replies.push(text) }); assert.equal(replies.length, 0);
-    await handler({ from: { id: 1 }, reply: async text => replies.push(text) });
+    await handler({ chat: {type:'group'}, from: {id:1}, reply: async text => replies.push(text) });
+    await handler({ chat: {type:'private'}, from: { id: 2 }, reply: async text => replies.push(text) }); assert.equal(replies.length, 0);
+    await handler({ chat: {type:'private'}, from: { id: 1 }, reply: async text => replies.push(text) });
     assert.match(replies[0], /abcdef0/); assert.match(replies[0], /409/); assert.match(replies[0], /belum terhubung/);
     assert.match(replies[0], /100 MB/); assert.match(replies[0], /restart: 5/);
 });

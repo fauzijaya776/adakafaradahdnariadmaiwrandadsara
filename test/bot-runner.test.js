@@ -121,7 +121,7 @@ for (const pendingMethod of ['getMe', 'deleteWebhook']) {
     });
 }
 
-test('health and readiness report dependency outages while the process remains alive', () => {
+test('health stays live during dependency recovery while readiness fails', () => {
     let handler;
     const context = {
         app: { get: (paths, fn) => { assert.equal(JSON.stringify(paths), '["/health","/ping"]'); handler = fn; } },
@@ -139,12 +139,15 @@ test('health and readiness report dependency outages while the process remains a
     }
     assert.deepEqual(request(), { 'Cache-Control': 'no-store', status: 200, text: 'OK' });
     context.botRunner.mode = 'standby';
-    assert.equal(request().status, 503);
+    assert.equal(request().text, 'RECOVERING');
+    assert.equal(request().status, 200);
     delete context.botRunner.mode;
     context.botRunner.isHealthy = () => false;
-    assert.equal(request().status, 503);
+    assert.equal(request().text, 'RECOVERING');
+    assert.equal(request().status, 200);
     context.botRunner.isHealthy = () => true; context.mongoose.connection.readyState = 0;
-    assert.equal(request().status, 503);
+    assert.equal(request().text, 'RECOVERING');
+    assert.equal(request().status, 200);
     context.botRunner.isAlive = () => false;
     assert.equal(request().status, 503);
     context.botRunner.isAlive = () => true;

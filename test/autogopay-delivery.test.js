@@ -19,7 +19,7 @@ function harness(onReview = () => true) {
         if(failSave && update.$set.delivered)throw Error('DB offline after Telegram accepted');
         Object.assign(state,update.$set);
     },updateMany:async(filter,update)=>{
-        if(state.deliveryState==='SENDING' && state.deliveryStartedAt<filter.deliveryStartedAt.$lt)Object.assign(state,update.$set);
+        if(filter.deliveryStartedAt && state.deliveryState==='SENDING' && state.deliveryStartedAt<filter.deliveryStartedAt.$lt)Object.assign(state,update.$set);
     },find:filter=>({limit:()=>({lean:async()=>{
         if(filter.reviewNotifiedAt)return state.deliveryState==='REVIEW' && !state.reviewNotifiedAt?[structuredClone(state)]:[];
         return ['READY','RETRY'].includes(state.deliveryState)?[structuredClone(state)]:[];
@@ -68,4 +68,19 @@ test('unacknowledged review alerts retry and only explicit owner confirmation ca
     await Promise.all([h.api.deliver(h.state, true), h.api.deliver(h.state, true)]);
     assert.equal(h.sent, 1);
     assert.equal(h.state.delivered, true);
+});
+test('an interrupted reservation without transaction ID triggers review without releasing stock',async()=>{
+    const updates=[];
+    const api=createDelivery({Order:{
+        updateMany:async (f,u)=>updates.push([f,u]),
+        find:()=>({limit:()=>({lean:async()=>[]})})
+    }});
+    await api.recover();
+    const [f,u]=updates[0];
+    assert.equal(f.status,'PENDING');
+    assert.equal(f.autogopayTxnId,null);
+    assert.equal(f.paymentReviewAt,null);
+    assert.ok(f.createdAt.$lt.getTime()<=Date.now()-300000);
+    assert.match(u.$set.paymentReviewReason,/agppulihkan/);
+    assert.deepEqual(Object.keys(u.$set).sort(),['paymentReviewAt','paymentReviewReason']);
 });

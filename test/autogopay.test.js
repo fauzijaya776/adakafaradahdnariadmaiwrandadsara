@@ -82,6 +82,24 @@ test('expiry: format WIB (sesuai dokumentasi) tetap diterima', () => {
     assert.equal(api.expiryDate('2026-10-30 16:15:00', now).toISOString(), '2026-10-30T09:15:00.000Z');
     assert.equal(api.expiryDate('2026-10-30T09:15:00Z', now).toISOString(), '2026-10-30T09:15:00.000Z');
 });
+test('active reconciliation runs first and terminal lookups have a separate bounded schedule', async () => {
+    const calls = [];
+    const context = { agpReady: true, process: { env: { AUTOGOPAY_API_KEY: 'test' } },
+        agpDelivery: { recover: async () => calls.push('delivery') }, paymentSessions: new Map(), Date, console,
+        Order: { find: filter => ({ sort: () => ({ limit: limit => ({ lean: async () => {
+            calls.push({filter, limit}); return [];
+        } }) }) }) } };
+    vm.createContext(context); vm.runInContext(statusCode, context);
+    await context.sweepAutoGoPayOrders();
+    await context.sweepAutoGoPayOrders();
+    assert.equal(calls[0].filter.status, 'PENDING');
+    assert.equal(calls[1], 'delivery');
+    assert.equal(calls[2].limit, 10);
+    assert.ok(calls[2].filter.createdAt.$gte.getTime() >= Date.now() - 7*86400000 - 1000);
+    assert.equal(calls[3].filter.status, 'PENDING');
+    assert.equal(calls.length, 5);
+});
+
 test('expiry tidak wajar/kosong tidak menggagalkan invoice yang sudah dibuat: pakai 15 menit', () => {
     const { api } = load(null);
     const now = Date.parse('2026-10-30T09:00:00Z');
@@ -104,7 +122,7 @@ test('sweeper keeps reservations on pending/outage and reconciles settled invoic
     let value = null, settled = 0, expired = 0;
     const row = { _id:'id',orderId:'agp',autogopayTxnId:'tx',amount:10000,status:'PENDING' };
     const context = { agpReady:true, agpDelivery:{recover:async()=>{}}, process:{env:{AUTOGOPAY_API_KEY:'test'}}, Date, console,
-        Order:{find:()=>({sort:()=>({limit:()=>({lean:async()=>[row]})})}),updateOne:async()=>{}},
+        Order:{find:filter=>({sort:()=>({limit:()=>({lean:async()=>filter.status==='PENDING'?[row]:[]})})}),updateOne:async()=>{}},
         paymentSessions:new Map(), autogopay:{checkPaymentStatus:async()=>{if(value===null)throw Error();return {status:value};}},
         fulfillAutoGoPayPaidOrder:async()=>{settled++;return {ok:true};},
         expireAutoGoPayOrder:async()=>{expired++;} };

@@ -10,14 +10,16 @@ test('database startup retries outages and index failures before enabling paymen
     let connects = 0; let indexes = 0; let protectedOrders = 0; let restoredGate;
     const timers = [];
     const context = {
+        mongoose: { connection: { transaction: work => work({}) } },
         connectDB: async () => { if (++connects === 1) throw Error('database offline'); },
         Order: {
             createIndexes: async () => { if (++indexes === 1) throw Error('index creation interrupted'); },
             updateMany: async (filter, update) => {
-                assert.equal(filter.paymentGateway, 'autogopay');
+                assert.equal(filter.$or[0].paymentGateway, 'autogopay');
+                assert.ok(filter.$or[1].status.$in.includes('PENDING'));
                 assert.equal(update.$unset.expiresAt, ''); protectedOrders++;
             },
-            find: () => ({ limit: () => ({ lean: async () => [{ orderId: 'held-1' }, { orderId: 'held-2' }] }) }),
+            find: () => ({ session() {return this;}, limit: () => ({ lean: async () => [{ orderId: 'held-1' }, { orderId: 'held-2' }] }) }),
         },
         Settings: { createIndexes: async () => {}, updateOne: async (filter, update) => { restoredGate = update.$set; } },
         console: { error() {} }, setTimeout: (fn, delay) => { timers.push({ fn, delay }); },
@@ -31,7 +33,7 @@ test('database startup retries outages and index failures before enabling paymen
     assert.equal(context.isReady(), false); assert.equal(timers[0].delay, 10000);
     timers.shift().fn(); await context.done;
     assert.equal(context.isReady(), true); assert.equal(connects, 3); assert.equal(indexes, 2);
-    assert.equal(protectedOrders, 1); assert.equal(restoredGate.autogopayActiveOrder, 'held-1');
+    assert.equal(protectedOrders, 2); assert.equal(restoredGate.autogopayActiveOrder, 'held-1');
     assert.equal(restoredGate.autogopayCircuitOpen, true); assert.equal(timers.length, 0);
 });
 

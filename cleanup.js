@@ -18,7 +18,7 @@
 
 require('dotenv').config();
 const mongoose = require('mongoose');
-const { connectDB, Order, User, Product } = require('./db');
+const { connectDB, Order, User } = require('./db');
 
 const APPLY = process.argv.includes('--apply');
 const REINDEX = process.argv.includes('--reindex');
@@ -159,54 +159,11 @@ async function ensureTtlIndex() {
 // -----------------------------------------------------------------
 // Pembersihan utama
 // -----------------------------------------------------------------
-async function recoverStrandedStock() {
-    line();
-    console.log('PEMULIHAN STOK NYANGKUT');
-    line();
-    console.log('  Order yang masih PENDING > 1 jam berarti prosesnya gagal di');
-    console.log('  tengah jalan (invoice hanya hidup 3 menit). Stoknya tertinggal');
-    console.log('  di reserved_stock dan tidak bisa dijual lagi.');
-    console.log('');
-
-    const strandedCutoff = new Date(Date.now() - 60 * 60 * 1000);
-    const stranded = await Order.find({
-        status: 'PENDING',
-        paymentGateway: { $ne: 'autogopay' },
-        createdAt: { $lt: strandedCutoff },
-        reservedItems: { $exists: true, $ne: [] }
-    }).lean();
-
-    const itemCount = stranded.reduce((sum, o) => sum + (o.reservedItems || []).length, 0);
-    console.log(`  Ditemukan: ${stranded.length} order (${itemCount} item stok tertahan)`);
-
-    if (stranded.length === 0) {
-        console.log('');
-        return;
-    }
-    if (!APPLY) {
-        console.log('  -> (dry run, stok belum dikembalikan)');
-        console.log('');
-        return;
-    }
-
-    let recovered = 0;
-    for (const order of stranded) {
-        try {
-            await Product.updateOne(
-                { id: order.productId, 'variants.slug': order.variantSlug },
-                {
-                    $push: { 'variants.$.stock': { $each: order.reservedItems } },
-                    $pull: { 'variants.$.reserved_stock': { $in: order.reservedItems } }
-                }
-            );
-            await Order.updateOne({ _id: order._id, status: 'PENDING' }, { $set: { status: 'EXPIRED' } });
-            recovered += 1;
-        } catch (error) {
-            console.log(`  - ${order.orderId}: GAGAL (${error.message})`);
-        }
-    }
-    console.log(`  -> stok dari ${recovered} order DIKEMBALIKAN ke penjualan.`);
-    console.log('');
+async function protectPendingOrders() {
+    const filter = { status: 'PENDING', expiresAt: { $exists: true } };
+    console.log('Invoice pending dengan TTL yang perlu dilepas:', await Order.countDocuments(filter));
+    if (APPLY) await Order.updateMany(filter, { $unset: { expiresAt: '' } });
+    console.log('Stok pending tetap ditahan sampai ada konfirmasi provider.');
 }
 
 async function cleanOrders() {
@@ -216,11 +173,11 @@ async function cleanOrders() {
 
     const junkCutoff = new Date(Date.now() - JUNK_ORDER_TTL_HOURS * 60 * 60 * 1000);
     const pakasirCutoff = new Date(Date.now() - Math.max(26, JUNK_ORDER_TTL_HOURS) * 3600000);
-    const junkFilter = { $or: [{ paymentGateway: { $ne: 'pakasir' } }, { createdAt: { $lt: pakasirCutoff } }], paymentGateway: { $ne: 'autogopay' }, status: { $ne: 'PAID' }, createdAt: { $lt: junkCutoff } };
+    const junkFilter = { $or: [{ paymentGateway: { $ne: 'pakasir' } }, { createdAt: { $lt: pakasirCutoff } }], paymentGateway: { $ne: 'autogopay' }, status: { $in: ['EXPIRED', 'CANCELLED', 'FAILED'] }, createdAt: { $lt: junkCutoff } };
     const junkCount = await Order.countDocuments(junkFilter);
 
     console.log(`1. Order TIDAK LUNAS lebih tua dari ${JUNK_ORDER_TTL_HOURS} jam`);
-    console.log(`   (PENDING / EXPIRED / CANCELLED / FAILED)`);
+    console.log(`   (EXPIRED / CANCELLED / FAILED)`);
     console.log(`   Ditemukan: ${junkCount} dokumen`);
     if (junkCount > 0) {
         const byStatus = await Order.aggregate([
@@ -288,7 +245,7 @@ async function cleanOrders() {
     // Beri expiresAt pada order sampah LAMA yang belum punya, supaya TTL bisa
     // mengurusnya sendiri ke depannya.
     const needTtl = await Order.countDocuments({
-        status: { $ne: 'PAID' },
+        status: { $in: ['EXPIRED', 'CANCELLED', 'FAILED'] },
         paymentGateway: { $ne: 'autogopay' },
         expiresAt: { $exists: false }
     });
@@ -297,7 +254,7 @@ async function cleanOrders() {
         for (const pakasir of [false, true]) {
             const hours = pakasir ? Math.max(26, JUNK_ORDER_TTL_HOURS) : JUNK_ORDER_TTL_HOURS;
             const result = await Order.updateMany(
-                { status: { $ne: 'PAID' }, paymentGateway: pakasir ? 'pakasir' : { $nin: ['pakasir', 'autogopay'] }, expiresAt: { $exists: false } },
+                { status: { $in: ['EXPIRED', 'CANCELLED', 'FAILED'] }, paymentGateway: pakasir ? 'pakasir' : { $nin: ['pakasir', 'autogopay'] }, expiresAt: { $exists: false } },
                 { $set: { expiresAt: new Date(Date.now() + hours * 3600000) } }
             );
             console.log(`   -> ${result.modifiedCount} dokumen dijadwalkan kedaluwarsa.`);
@@ -364,8 +321,8 @@ async function main() {
 
     await printUsage('PEMAKAIAN STORAGE — SEBELUM');
     await diagnose();
+    await protectPendingOrders();
     await ensureTtlIndex();
-    await recoverStrandedStock();
     await cleanOrders();
     if (REINDEX) await rebuildIndexes();
 

@@ -24,12 +24,12 @@ test('updates from one user are serialized and cannot occupy all worker slots', 
     const guard = createGuard({ isOwner: () => false, onError: e => { throw e; } });
     guard.dispatch(ctx(1), () => { events.push('first'); return new Promise(resolve => { release = resolve; }); });
     guard.dispatch(ctx(1), () => events.push('second'));
-    guard.dispatch(ctx(1), () => events.push('flood'));
+    for (let i = 3; i <= 6; i++) guard.dispatch(ctx(1), () => events.push(i));
     guard.dispatch(ctx(2), () => events.push('other'));
     await flush(); assert.deepEqual(events, ['first', 'other']);
     assert.equal(guard.stats().dropped, 1);
     release(); await flush();
-    assert.deepEqual(events, ['first', 'other', 'second']);
+    assert.deepEqual(events, ['first', 'other', 'second', 3, 4, 5]);
     assert.equal(guard.stats().active, 0); assert.equal(guard.stats().queued, 0);
     guard.dispatch(ctx(1), () => events.push('later')); await flush();
     assert.equal(events.at(-1), 'later');

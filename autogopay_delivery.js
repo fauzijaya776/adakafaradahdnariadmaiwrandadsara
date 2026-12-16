@@ -46,12 +46,17 @@ module.exports = function createDelivery({ Order, telegram, formatItemsForFile, 
         return true;
     }
     async function recover() {
+        // A restart between committing stock and saving the gateway ID bypasses catch().
+        await Order.updateMany({ paymentGateway: 'autogopay', status: 'PENDING', autogopayTxnId: null,
+            paymentReviewAt: null, createdAt: { $lt: new Date(Date.now() - 5 * 60000) } },
+        { $set: { paymentReviewAt: new Date(),
+            paymentReviewReason: 'ID transaksi belum tersimpan. Cocokkan dashboard lalu gunakan /agppulihkan.' } });
         await Order.updateMany({ paymentGateway: 'autogopay', deliveryState: 'SENDING', delivered: { $ne: true },
             deliveryStartedAt: { $lt: new Date(Date.now() - 5 * 60000) } }, { $set: {
                 deliveryState: 'REVIEW', deliveryReviewReason: 'Bot terhenti saat mengirim akun. Periksa chat; jangan kirim ulang tanpa verifikasi.',
             } });
         const reviews = await Order.find({ paymentGateway: 'autogopay', reviewNotifiedAt: { $exists: false },
-            $or: [{ deliveryState: 'REVIEW' }, { paymentReviewAt: { $exists: true } }] }).limit(20).lean();
+            $or: [{ deliveryState: 'REVIEW' }, { status: 'PENDING', paymentReviewAt: { $exists: true } }] }).limit(20).lean();
         for (const order of reviews) await notifyReview(order);
         const pending = await Order.find({ paymentGateway: 'autogopay', status: 'PAID', delivered: { $ne: true },
             $or: [{ deliveryState: 'READY' }, { deliveryState: 'RETRY', deliveryRetryAt: { $lte: new Date() } }] }).limit(20).lean();

@@ -138,6 +138,9 @@ test('Render health stays live during dependency recovery; readiness reports the
         return result;
     }
     assert.deepEqual(request(), { 'Cache-Control': 'no-store', status: 200, text: 'OK' });
+    context.botRunner.mode = 'standby';
+    assert.equal(request().status, 503);
+    delete context.botRunner.mode;
     context.botRunner.isHealthy = () => false;
     assert.equal(request().status, 200);
     context.botRunner.isHealthy = () => true; context.mongoose.connection.readyState = 0;

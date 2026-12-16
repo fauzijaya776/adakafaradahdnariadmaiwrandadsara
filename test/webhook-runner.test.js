@@ -10,15 +10,15 @@ const origin = 'https://adakafaradahdnariadmaiwrandadsara-1-bkyv.onrender.com';
 const secret = 'a'.repeat(64);
 const flush = () => new Promise(resolve => setImmediate(resolve));
 
-async function fixture(t, { execute = async () => {}, seen = new Set(), failReceipt = false,
-    configuredSecret = secret, renderOrigin = origin } = {}) {
+async function fixture(t, { execute = async () => {}, seen = new Map(), failReceipt = false,
+    configuredSecret = secret, renderOrigin = origin, text = '/start', onInterrupted, webhookError = {} } = {}) {
     const app = express();
     const bot = new Telegraf('123:test'); const calls = [];
     bot.telegram.callApi = async (method, payload) => {
         calls.push({ method, payload });
         if (method === 'getMe') return { id: 123, first_name: 'Test', username: 'test_bot', is_bot: true };
         if (method === 'setWebhook') return true;
-        if (method === 'getWebhookInfo') return { url: origin + '/telegram/update' };
+        if (method === 'getWebhookInfo') return { url: origin + '/telegram/update', ...webhookError };
         assert.fail('unexpected Telegram method ' + method);
     };
     const db = { readyState: 1, collection: name => name === 'telegram_webhook_config'
@@ -28,9 +28,16 @@ async function fixture(t, { execute = async () => {}, seen = new Set(), failRece
         } } : { createIndex: async () => {}, insertOne: async doc => {
             if (failReceipt) throw Error('offline');
             if (seen.has(doc._id)) throw Object.assign(Error('duplicate'), { code: 11000 });
-            seen.add(doc._id);
+            seen.set(doc._id, doc);
+        }, findOne: async f => seen.get(f._id),
+        deleteOne: async f => seen.delete(f._id),
+        updateOne: async (f,u) => {
+            const prior = seen.get(f._id);
+            if (prior?.token !== f.token) return {matchedCount:0};
+            Object.assign(prior,u.$set);
+            return {matchedCount:1};
         } } };
-    const runner = create({ bot, app, origin: renderOrigin, token: '123:test', configuredSecret, db, dataReady: () => true });
+    const runner = create({ bot, app, origin: renderOrigin, token: '123:test', configuredSecret, db, onInterrupted, dataReady: () => true });
     const guard = guardFactory({ isOwner: () => false, onError: e => { throw e; } });
     bot.use((ctx, next) => runner.track(ctx.update, guard.dispatch(ctx, () => runner.once(ctx.update, next))));
     bot.use(execute);
@@ -39,7 +46,7 @@ async function fixture(t, { execute = async () => {}, seen = new Set(), failRece
     t.after(async () => { guard.stop(); runner.stop(); await task; server.closeAllConnections(); await new Promise(r => server.close(r)); });
     const post = (id, header = secret) => fetch('http://127.0.0.1:' + server.address().port + '/telegram/update', {
         method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Telegram-Bot-Api-Secret-Token': header },
-        body: JSON.stringify({ update_id: id, message: { message_id: id, date: 1, text: '/start',
+        body: JSON.stringify({ update_id: id, message: { message_id: id, date: 1, text,
             from: { id: 2, is_bot: false, first_name: 'Buyer' }, chat: { id: 2, type: 'private' } } }),
     });
     return { runner, guard, post, calls };
@@ -58,7 +65,7 @@ test('Render registers the verified production URL, preserves the Telegram backl
 });
 
 test('duplicate deliveries wait for the same handler, with replay protection across restart', async t => {
-    const seen = new Set(); let handled = 0; let release, start;
+    const seen = new Map(); let handled = 0; let release, start;
     const started = new Promise(r => { start = r; });
     const h = await fixture(t, { seen, execute: () => { handled++; start(); return new Promise(r => { release = r; }); } });
     const p = h.post(20); await started; const duplicate = h.post(20); release();
@@ -79,4 +86,32 @@ test('a different Render service stays on standby without claiming the productio
     const h = await fixture(t, { renderOrigin: 'https://old.onrender.com' });
     assert.equal(h.runner.mode, 'standby'); assert.equal(h.calls.length, 0);
     assert.equal((await h.post(40)).status, 503);
+});
+
+test('replays interrupted menu once, waits for live claims and never repeats financial actions', async t => {
+    const seen = new Map();
+    for (const id of [60,61,62]) seen.set('123:'+id, {token:'old',state:'running',leaseUntil:new Date(id===61?Date.now()+60000:0)});
+    let calls = 0, warnings = 0;
+    const h = await fixture(t, {seen, execute:()=>{calls++;}});
+    assert.equal((await h.post(60)).status,200);
+    assert.equal((await h.post(60)).status,200);
+    assert.equal((await h.post(61)).status,503);
+    assert.equal(calls,1);
+    const admin = await fixture(t,{seen,text:'/resend ABC',execute:()=>{calls++;},onInterrupted:async()=>{warnings++;}});
+    assert.equal((await admin.post(62)).status,200);
+    assert.equal((await admin.post(62)).status,200);
+    assert.equal(warnings,1);
+    assert.equal(calls,1);
+});
+
+test('the supervisor repairs rejected webhook credentials without dropping updates or looping', async t => {
+    t.mock.timers.enable({apis:['setTimeout']});
+    const h = await fixture(t, {webhookError:{last_error_date:123,last_error_message:'Wrong response: 403 Forbidden'}});
+    const registrations = () => h.calls.filter(c => c.method === 'setWebhook');
+    assert.equal(registrations().length,1);
+    t.mock.timers.tick(60000); await flush();
+    assert.equal(registrations().length,2);
+    assert.equal(registrations()[1].payload.drop_pending_updates,false);
+    t.mock.timers.tick(60000); await flush();
+    assert.equal(registrations().length,2);
 });

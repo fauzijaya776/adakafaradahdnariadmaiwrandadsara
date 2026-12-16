@@ -150,10 +150,10 @@ test('legacy stock restoration rolls back expiry on failure and restores only on
         } },
     };
     vm.runInNewContext(source.slice(source.indexOf('async function expireLegacyReservation'), source.indexOf('async function expirePakasirOrder')), context);
-    await assert.rejects(context.expireLegacyReservation('order'));
+    await assert.rejects(context.expireLegacyReservation('order','pakasir'));
     assert.equal(state.status, 'PENDING');
     fail = false;
-    await context.expireLegacyReservation('order');
-    assert.equal(await context.expireLegacyReservation('order'), null);
+    await context.expireLegacyReservation('order','pakasir');
+    assert.equal(await context.expireLegacyReservation('order','pakasir'), null);
     assert.deepEqual(state, { status: 'EXPIRED', stock: ['item'] });
 });

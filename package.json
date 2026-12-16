@@ -4,6 +4,7 @@
   "description": "A Telegram bot for an app store.",
   "main": "bot.js",
   "scripts": {
+    "test": "node --test test/*.test.js",
     "start": "node all.js",
     "web": "node all.js"
   },

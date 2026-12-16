@@ -6,7 +6,7 @@ const PATH = '/telegram/update';
 const PRIMARY = 'https://adakafaradahdnariadmaiwrandadsara-1-bkyv.onrender.com';
 
 module.exports = function createWebhookRunner({ bot, app, origin, db, token, dataReady,
-    primary = PRIMARY, configuredSecret }) {
+    primary = PRIMARY, configuredSecret, onInterrupted }) {
     const url = new URL(PATH, origin);
     if (url.protocol !== 'https:') throw Error('Webhook Telegram memerlukan HTTPS.');
     const enabled = url.origin === new URL(primary).origin;
@@ -14,7 +14,7 @@ module.exports = function createWebhookRunner({ bot, app, origin, db, token, dat
     const pending = new Map();
     const admissions = new WeakMap();
     let secret, stopped = false, registered = false, failure = null, task, timer, wake;
-    let indexed = false;
+    let indexed = false, lastDeliveryError = 0, lastChecked = 0;
     const receipts = () => db.collection('telegram_update_receipts');
 
     async function loadSecret() {
@@ -48,12 +48,18 @@ module.exports = function createWebhookRunner({ bot, app, origin, db, token, dat
                 if (stopped) return;
                 const info = registered && await bot.telegram.getWebhookInfo();
                 if (stopped) return;
-                if (!info || info.url !== url.href) {
+                // Telegram can still point to this URL with an obsolete secret after a deploy.
+                // Re-register once per new authorization failure, preserving pending updates.
+                const denied = info && info.last_error_date > lastDeliveryError &&
+                    /\b(401|403|404)\b/.test(info.last_error_message || '');
+                if (!info || info.url !== url.href || denied) {
                     await bot.telegram.setWebhook(url.href, {
                         secret_token: secret, max_connections: 8, drop_pending_updates: false,
                     });
+                    if (denied) lastDeliveryError = info.last_error_date;
                     console.log('[BOT] Webhook Telegram terdaftar di ' + url.origin);
                 }
+                lastChecked = Date.now();
                 registered = true;
                 delay = 5000;
             } catch (err) {
@@ -107,7 +113,7 @@ module.exports = function createWebhookRunner({ bot, app, origin, db, token, dat
             // Leave the registration intact so the next inbound message can wake Render.
         },
         isAlive: () => !stopped,
-        isHealthy: () => !stopped && registered,
+        isHealthy: () => !stopped && registered && Date.now() - lastChecked < 150000,
         lastFailure: () => failure,
         track(update, work) {
             const admission = admissions.get(update);
@@ -123,15 +129,45 @@ module.exports = function createWebhookRunner({ bot, app, origin, db, token, dat
                     await receipts().createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 });
                     indexed = true;
                 }
-                // Claim before any side effects. Replays, including after restart, must
-                // never execute a checkout or an owner action twice.
-                await receipts().insertOne({ _id: botId + ':' + update.update_id,
-                    expiresAt: new Date(Date.now() + 2 * 86400000) }, { writeConcern: { w: 'majority' } });
+                const key = botId + ':' + update.update_id;
+                const token = crypto.randomUUID();
+                const now = Date.now();
+                const readOnly = /^(?:\/(?:start|stock|caraorder|botstatus)(?:@\w+)?|🛒 List Produk|📦 Cek Stok|🧾 Riwayat Transaksi)$/.test(update.message?.text || '') ||
+                    /^(?:show_stock|refresh_stock|show_history|back_to_start|history_page_\d+|list_products_\d+|show_product_.+_page_\d+)$/.test(update.callback_query?.data || '');
+                const claim = { token, state: 'running', leaseUntil: new Date(now + 90000) };
+                try {
+                    await receipts().insertOne({ _id: key, ...claim, expiresAt: new Date(now + 2 * 86400000) },
+                        { writeConcern: { w: 'majority' } });
+                } catch (error) {
+                    if (error.code !== 11000) throw error;
+                    const prior = await receipts().findOne({ _id: key });
+                    // Old receipts have no state. Their effects cannot be replayed safely.
+                    if (prior && (!prior.state || prior.state === 'done')) return;
+                    if (!prior || prior.leaseUntil > new Date()) { admission.retry = true; return; }
+                    const reclaimed = await receipts().updateOne({ _id: key, token: prior.token, state: 'running' },
+                        { $set: claim });
+                    if (!reclaimed.matchedCount) { admission.retry = true; return; }
+                    if (!readOnly) {
+                        // A checkout or admin action may have committed before the crash.
+                        // Notify the sender instead of executing that operation again.
+                        if (!onInterrupted) throw Error('No interruption handler');
+                        await onInterrupted(update);
+                        await receipts().updateOne({ _id: key, token }, { $set: { state: 'done' } });
+                        return;
+                    }
+                }
+                try {
+                    await next();
+                } catch (error) {
+                    if (readOnly) await receipts().deleteOne({ _id: key, token });
+                    admission.retry = true;
+                    throw error;
+                }
+                await receipts().updateOne({ _id: key, token }, { $set: { state: 'done' } });
             } catch (err) {
-                if (err.code !== 11000) admission.retry = true;
-                return;
+                admission.retry = true;
+                throw err;
             }
-            return next();
         },
     };
 };

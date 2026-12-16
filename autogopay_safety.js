@@ -41,11 +41,12 @@ module.exports = function createSafety({ mongoose, Order, Product, User, Setting
             { $unset: { autogopayActiveOrder: '' }, ...(notBefore ? { $max: { autogopayNextGenerateAt: notBefore } } : {}) }, { session });
     }
     async function flagReview(orderId, reason) {
-        // A timeout is ambiguous: retain inventory and the merchant gate until resolved.
-        await Order.updateOne({ orderId, paymentGateway: 'autogopay', status: 'PENDING' }, {
+        // The active order already blocks new invoices while the outcome is unclear.
+        // Never open a separate merchant-wide circuit for a Telegram display error.
+        const result = await Order.updateOne({ orderId, paymentGateway: 'autogopay', status: 'PENDING' }, {
             $set: { paymentReviewReason: reason, paymentReviewAt: new Date() }, $unset: { expiresAt: '' },
         });
-        await Settings.updateOne({ identifier: 'global-settings' }, { $set: { autogopayCircuitOpen: true } });
+        return result.matchedCount > 0;
     }
     function variantFor(product, order) {
         return product && product.variants.find(v => v.slug === order.variantSlug);
@@ -74,6 +75,7 @@ module.exports = function createSafety({ mongoose, Order, Product, User, Setting
             variant.stock.push(...items);
             order.status = terminalStatus === 'cancelled' ? 'CANCELLED' : 'EXPIRED';
             order.inventoryState = 'RELEASED';
+            order.paymentReviewAt = undefined;
             if (!absentVerifiedBy) order.providerTerminalAt = new Date();
             // Keep the paid/cancelled audit trail. No TTL on unresolved or protected orders.
             order.expiresAt = undefined; order.activeBuyerKey = undefined;

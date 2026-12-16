@@ -38,7 +38,7 @@ module.exports = function createUpdateGuard({ isOwner, onError }) {
             const key = String(ctx.from?.id || ctx.chat?.id || 'channel');
             const lane = isOwner(ctx) ? owner : regular;
             const canRun = lane.active < lane.limit && !busy.has(key);
-            if ((users.get(key) || 0) >= 2 || (!canRun && lane.queue.length >= lane.queueLimit)) {
+            if ((users.get(key) || 0) >= 5 || (!canRun && lane.queue.length >= lane.queueLimit)) {
                 dropped++;
                 // No per-update rejection send: that would turn a flood into more API requests.
                 if (Date.now() - lastNoticeAt > 2000 && ctx.callbackQuery) {

@@ -136,3 +136,14 @@ test('owner verification can release an aged missing invoice only once', async (
     assert.match(h.state.order.paymentReviewReason, /owner/);
     assert.deepEqual(h.state.product.variants[0].stock, ['B','A']);
 });
+test('a QR display error never freezes the merchant or changes a completed order',async()=>{
+    for (const matchedCount of [0,1]) {
+        const safety=createSafety({Order:{updateOne:async(filter,u)=>{
+            assert.equal(filter.status,'PENDING');
+            assert.equal(filter.paymentGateway,'autogopay');
+            assert.ok(u.$set.paymentReviewAt);
+            return {matchedCount};
+        }}, Settings:{updateOne:async()=>assert.fail('global freeze')}});
+        assert.equal(await safety.flagReview('order','display timeout'),Boolean(matchedCount));
+    }
+});

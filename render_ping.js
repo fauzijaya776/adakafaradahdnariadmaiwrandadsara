@@ -21,7 +21,7 @@ module.exports = function renderPing({ db, runner, owners, env = process.env, re
             const version = revision;
             const saved = await collection().findOne(key, {timeoutMS:5000});
             if (version !== revision || stopped) return;
-            mode = modes.has(saved?.mode) ? saved.mode : 'hemat';
+            mode = modes.has(saved?.mode) ? saved.mode : '24h';
         }
         const start = now();
         const hour = (new Date(start).getUTCHours() + 8) % 24;

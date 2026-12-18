@@ -18,8 +18,16 @@ function fixture(t, {url='https://shop.onrender.com', request, mode}={}) {
         message:{text:'/keepalive '+choice},reply:async text=>replies.push(text)});
     return {ping,calls,send,init,replies,runner};
 }
-test('default starts at 08 WITA, repeats every 10 minutes and stops at 18',async t=>{
+test('default pings outside business hours without a saved setting',async t=>{
     const {ping,calls}=fixture(t);
+    await ping.start();
+    assert.match(ping.status(),/24 jam/);
+    assert.deepEqual(calls,['https://shop.onrender.com/live']);
+    t.mock.timers.tick(600000);await flush();
+    assert.equal(calls.length,2);
+});
+test('saved hemat starts at 08 WITA, repeats every 10 minutes and stops at 18',async t=>{
+    const {ping,calls}=fixture(t,{mode:'hemat'});
     await ping.start();assert.equal(calls.length,0);
     t.mock.timers.tick(60000);await flush();
     assert.deepEqual(calls,['https://shop.onrender.com/live']);
@@ -30,7 +38,7 @@ test('default starts at 08 WITA, repeats every 10 minutes and stops at 18',async
     assert.match(ping.status(),/HTTP 200/);
 });
 test('private owner only, mode persists and shutdown cancels future pings',async t=>{
-    const {ping,init,calls,send,replies}=fixture(t);
+    const {ping,init,calls,send,replies}=fixture(t,{mode:'off'});
     await ping.start();await send('24h',2);await send('24h',1,'group');
     assert.equal(calls.length+replies.length,0);
     await send('24h');assert.equal(calls.length,1);

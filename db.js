@@ -64,6 +64,7 @@ const OrderSchema = new mongoose.Schema({
     reservationAudit: [String],
     inventoryState: { type: String, enum: ['HELD', 'RELEASED', 'SOLD', 'REVIEW'] },
     paymentReviewReason: String,
+    reminderAt: Date,
     paymentReviewAt: Date,
     providerTerminalAt: Date,
     deliveryState: { type: String, enum: ['READY', 'SENDING', 'RETRY', 'DELIVERED', 'REVIEW'] },

@@ -44,9 +44,11 @@ async function fixture(t, { execute = async () => {}, seen = new Map(), failRece
     const server = app.listen(0, '127.0.0.1'); await once(server, 'listening');
     const task = runner.start(); await flush();
     t.after(async () => { guard.stop(); runner.stop(); await task; server.closeAllConnections(); await new Promise(r => server.close(r)); });
-    const post = (id, header = secret) => fetch('http://127.0.0.1:' + server.address().port + '/telegram/update', {
+    const post = (id, header = secret, data) => fetch('http://127.0.0.1:' + server.address().port + '/telegram/update', {
         method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Telegram-Bot-Api-Secret-Token': header },
-        body: JSON.stringify({ update_id: id, message: { message_id: id, date: 1, text,
+        body: JSON.stringify(data ? { update_id:id, callback_query:{id:String(id), data,
+            from:{id:2,is_bot:false,first_name:'Buyer'},message:{message_id:id,chat:{id:2,type:'private'}}} }
+            : { update_id: id, message: { message_id: id, date: 1, text,
             from: { id: 2, is_bot: false, first_name: 'Buyer' }, chat: { id: 2, type: 'private' } } }),
     });
     return { runner, guard, post, calls };
@@ -247,4 +249,14 @@ test('monitor stays private and reports outages without exposing URL parameters'
     assert.doesNotMatch(replies[0],/hidden/);
     assert.match(replies[0],/Database • pemulihan/);
     assert.match(replies[0],/Login gagal 1 • dibatasi 1/);
+});
+
+test('private catalog bypasses receipt storage but checkout and cancellation still fail closed', async t => {
+    const events = [];
+    const h = await fixture(t, {failReceipt:true,execute:ctx=>events.push(ctx.callbackQuery.data)});
+    for (const id of [800,800]) assert.equal((await h.post(id,secret,'list_products_1')).status,200);
+    for (const [i,data] of ['tokopay_p_v_1','autogopay_p_v_1','cancel_payment_42','admin_menu'].entries()) {
+        assert.equal((await h.post(810+i,secret,data)).status,503);
+    }
+    assert.deepEqual(events,['list_products_1']);
 });

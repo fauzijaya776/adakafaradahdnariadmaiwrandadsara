@@ -221,3 +221,17 @@ test('an already-paid local order is never sent to the provider cancellation end
     const h=cancellationHarness('owner-of-order',true);await h.invoke();
     assert.equal(h.cancelled,0);assert.equal(h.expired,0);assert.equal(h.settled,1);
 });
+
+test('a stalled invoice alerts the owner without releasing stock or the merchant lock',async()=>{
+    const sent=[], writes=[];
+    const ctx={Date,ownerIdList:()=>['1'],bot:{telegram:{sendMessage:async(...args)=>sent.push(args)}},
+        Order:{findOne:filter=>{
+            assert.equal(filter.status,'PENDING');
+            return {select:()=>({lean:async()=>({_id:1,orderId:'AGP-old'})})};
+        },updateOne:async (query,update)=>writes.push(update)}};
+    vm.runInNewContext(statusCode,ctx);
+    await ctx.alertStalledInvoice();
+    assert.equal(sent.length,1);
+    assert.match(sent[0][1],/agppulihkan/);
+    assert.deepEqual(Object.keys(writes[0].$set),['reminderAt']);
+});

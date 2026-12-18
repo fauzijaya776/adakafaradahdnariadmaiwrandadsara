@@ -2485,6 +2485,25 @@ async function reconcileAutoGoPayBatch(filter, limit) {
         } catch (error) { console.error('[AUTOGOPAY] Reconcile order:', order.orderId, error.message); }
     }
 }
+// Even when generate crashed before saving an ID, the merchant gate must
+// stay closed until the owner verifies the provider dashboard.
+async function alertStalledInvoice() {
+    const now = Date.now();
+    const filter = { paymentGateway:'autogopay',status:'PENDING',
+        createdAt:{ $lt:new Date(now - 5 * 60000) },
+        $and: [
+            { $or:[{ autogopayTxnId:null }, { autogopayExpiresAt:{ $lt:new Date(now - 120000) } },
+                { createdAt:{ $lt:new Date(now - 30 * 60000) } }] },
+            { $or:[{ reminderAt:null },{ reminderAt:{ $lt:new Date(now - 3600000) } }] },
+        ] };
+    const pending = await Order.findOne(filter).select('orderId autogopayTxnId').lean();
+    if (!pending) return;
+    const instruction = pending.autogopayTxnId ? 'Gunakan /agpcek.' : 'Cocokkan ID di dashboard lalu gunakan /agppulihkan.';
+    const sent = await Promise.allSettled(ownerIdList().map(id => bot.telegram.sendMessage(id,
+        'QRIS baru tertahan oleh ' + pending.orderId + '. ' + instruction + ' Jangan melepas stok sebelum status pasti.')));
+    if (sent.some(r => r.status === 'fulfilled')) await Order.updateOne({ _id:pending._id, status:'PENDING' },
+        { $set:{ reminderAt:new Date(now) } });
+}
 async function sweepAutoGoPayOrders() {
     if (autogopaySweeping || !agpReady) return;
     autogopaySweeping = true;
@@ -3601,6 +3620,7 @@ databaseReady.then(() => {
     schedule(runStorageMaintenance, 30000, MAINTENANCE_INTERVAL_HOURS * 3600000);
     schedule(sweepPakasirOrders, 20000, 120000);
     schedule(sweepAutoGoPayOrders, 5000, 60000);
+    schedule(alertStalledInvoice, 30000, 300000);
     if (alimSync.isEnabled()) schedule(() => alimSync.syncAlimSales(), 45000, 180000);
     schedule(() => docheck.runDigitalOceanCheck(bot), 60000, docheck.CHECK_INTERVAL_MS);
 });

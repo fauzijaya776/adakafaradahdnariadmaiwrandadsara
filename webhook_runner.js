@@ -13,6 +13,10 @@ module.exports = function createWebhookRunner({ bot, app, origin, db, token, dat
     let retryAfter = 0;
     const botId = String(token).split(':')[0];
     const pending = new Map();
+    // These exact private menu buttons cannot create invoices or mutate inventory.
+    // HTTP duplicates already join pending. After a restart a repeat only redraws the menu.
+    const menus = new Map();
+    const menuButton = /^(?:show_stock|refresh_stock|list_products_\d+|show_product_[^_]+_page_\d+|back_to_details_[^_]+_page_\d+)$/;
     const admissions = new WeakMap();
     let secret, stopped = false, registered = false, failure = null, task, timer, wake;
     let indexed = false, lastDeliveryError = 0, lastChecked = 0;
@@ -213,6 +217,16 @@ module.exports = function createWebhookRunner({ bot, app, origin, db, token, dat
                     if (update.callback_query) await bot.telegram.answerCbQuery(update.callback_query.id, notice, { show_alert:true });
                     else if (update.message?.chat?.type === 'private') await bot.telegram.sendMessage(update.message.chat.id, notice);
                 } catch { admission.retry = true; }
+                return;
+            }
+            const cb = update.callback_query;
+            if (!update.message && cb?.message?.chat?.type === 'private' &&
+                cb.from?.id === cb.message.chat.id && menuButton.test(cb.data)) {
+                if (menus.get(update.update_id) > Date.now()) return;
+                try { await next(); }
+                catch (error) { admission.retry = true; throw error; }
+                if (menus.size >= 2048) menus.delete(menus.keys().next().value);
+                menus.set(update.update_id, Date.now() + 120000);
                 return;
             }
             let storing = true;

@@ -54,7 +54,8 @@ module.exports = function createSafety({ mongoose, Order, Product, User, Setting
     function heldItems(order, variant) {
         const items = Array.from(order.reservedItems || []);
         return variant && items.length === order.quantity && new Set(items).size === items.length &&
-            items.every(item => variant.reserved_stock.includes(item) && !variant.stock.includes(item));
+            items.every(item => variant.reserved_stock.indexOf(item) >= 0 &&
+                variant.reserved_stock.indexOf(item) === variant.reserved_stock.lastIndexOf(item) && !variant.stock.includes(item));
     }
     async function expire(orderId, terminalStatus, absentVerifiedBy) {
         if (!['expired', 'cancelled'].includes(terminalStatus)) throw new Error('Status terminal provider wajib terverifikasi.');
@@ -103,7 +104,8 @@ module.exports = function createSafety({ mongoose, Order, Product, User, Setting
             } else if (order.inventoryState === 'RELEASED' && variant && variant.stock.length >= order.quantity) {
                 // Late payment: allocate fresh inventory; never send released credentials blindly.
                 items = variant.stock.slice(0, order.quantity);
-                if (new Set(items).size !== order.quantity || items.some(i => variant.reserved_stock.includes(i))) items = null;
+                if (new Set(items).size !== order.quantity || items.some(i => variant.reserved_stock.includes(i) ||
+                    variant.stock.indexOf(i) !== variant.stock.lastIndexOf(i))) items = null;
                 else variant.stock.splice(0, order.quantity);
             }
             if (!order.reservationAudit) order.reservationAudit = Array.from(order.reservedItems || []);

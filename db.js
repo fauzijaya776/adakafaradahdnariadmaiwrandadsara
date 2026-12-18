@@ -45,6 +45,7 @@ const UserSchema = new mongoose.Schema({
 
 // Skema untuk Pesanan
 const OrderSchema = new mongoose.Schema({
+    telegramCheckoutKey: String,
     orderId: { type: String, unique: true, required: true },
     // Dipakai TTL index di bawah: order yang TIDAK jadi dibayar otomatis
     // dihapus MongoDB setelah tanggal ini. Order PAID -> field ini di-unset,
@@ -152,6 +153,8 @@ const SettingsSchema = new mongoose.Schema({
 OrderSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0, name: 'ttl_expiresAt' });
 
 // Dipakai fitur 'Riwayat Transaksi' (sebelumnya collection scan tiap ditekan).
+OrderSchema.index({ telegramCheckoutKey: 1 }, { unique: true,
+    partialFilterExpression: { telegramCheckoutKey: { $type: 'string' } } });
 OrderSchema.index({ 'customerInfo.telegramUserId': 1, status: 1 });
 OrderSchema.index({ activeBuyerKey: 1 }, { unique: true,
     partialFilterExpression: { activeBuyerKey: { $type: 'string' } } });

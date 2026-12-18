@@ -147,3 +147,13 @@ test('a QR display error never freezes the merchant or changes a completed order
         assert.equal(await safety.flagReview('order','display timeout'),Boolean(matchedCount));
     }
 });
+
+test('ambiguous duplicate stock cannot be delivered on a late payment',async()=>{
+    const h=harness();
+    await h.safety.expire('AGP-1','expired');
+    h.state.product.variants[0].stock=['B','B'];
+    await h.safety.settle('AGP-1');
+    assert.equal(h.state.order.deliveryState,'REVIEW');
+    assert.deepEqual(h.state.order.reservedItems,[]);
+    assert.deepEqual(h.state.product.variants[0].stock,['B','B']);
+});

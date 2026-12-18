@@ -160,9 +160,13 @@ const serviceMonitor = require('./service_monitor')({
     runner: botRunner, owners: ownerIdList, queue: updateGuard,
     databaseReady: () => agpReady && mongoose.connection.readyState === 1,
 });
+const checkout = require('./checkout_guard');
+const navigation = require('./navigation');
+const trackProfile = navigation.profileTracker();
 serviceMonitor.attach(bot);
 bot.use((ctx, next) => {
     protectTelegram(ctx.telegram);
+    navigation.acknowledge(ctx);
     const work = updateGuard.dispatch(ctx, botRunner.once ? () => botRunner.once(ctx.update, next) : next);
     botRunner.track?.(ctx.update, work);
 });
@@ -1196,7 +1200,7 @@ bot.use(async (ctx, next) => {
     //console.log(JSON.stringify(ctx.update, null, 2));
     if (ctx.from && !ctx.from.is_bot) {
         try {
-            ctx.state.user = await ensureUser(ctx.from, ctx.chat?.type === 'private' && Boolean(ctx.message || ctx.callbackQuery));
+            ctx.state.user = await trackProfile(ctx, () => ensureUser(ctx.from, ctx.chat?.type === 'private' && Boolean(ctx.message || ctx.callbackQuery)));
         } catch (error) {
             console.error("Error in user middleware:", error);
         }
@@ -1205,11 +1209,10 @@ bot.use(async (ctx, next) => {
 });
 
 async function findProductAndVariant(productId, variantSlug) {
-    const product = await Product.findOne({ id: productId }).lean();
+    const [product] = await Product.aggregate([{ $match: { id: productId } }, { $project: PRODUCT_MENU_FIELDS }]);
     if (!product) return { product: null, variant: null };
     const variant = product.variants.find(v => v.slug === variantSlug);
     if (!variant) return { product, variant: null };
-    variant.stockCount = variant.stock?.length || 0;
     return { product, variant };
 }
 
@@ -1311,13 +1314,17 @@ const PRODUCT_MENU_FIELDS = {
 };
 async function generateProductListMessageAndKeyboard(page = 1) {
     const productsPerPage = 10;
-    const totalProducts = await Product.countDocuments();
-    const totalPages = Math.max(1, Math.ceil(totalProducts / productsPerPage));
-    page = Math.min(Math.max(1, page), totalPages);
-    const products = await Product.aggregate([
-        { $sort: { name: 1, _id: 1 } }, { $skip: (page - 1) * productsPerPage }, { $limit: productsPerPage },
+    page = Number.isSafeInteger(page) && page > 0 && page <= 1000000 ? page : 1;
+    const readPage = offset => Product.aggregate([
+        { $sort: { name: 1, _id: 1 } }, { $skip: offset }, { $limit: productsPerPage },
         { $project: PRODUCT_MENU_FIELDS },
     ]);
+    const [totalProducts, requested] = await Promise.all([
+        Product.countDocuments(), readPage((page - 1) * productsPerPage),
+    ]);
+    const totalPages = Math.max(1, Math.ceil(totalProducts / productsPerPage));
+    const products = page > totalPages ? await readPage((totalPages - 1) * productsPerPage) : requested;
+    page = Math.min(page, totalPages);
 
     let message = `*LIST PRODUK*\nPage ${page}/${totalPages}\n────────────✧\n`;
     const keyboardButtons = [];
@@ -1361,19 +1368,9 @@ async function generateProductListMessageAndKeyboard(page = 1) {
 // sehingga customer bisa langsung menekan nomor produk untuk melihat detail
 // dan membeli tanpa harus membuka menu 'List Produk' lagi.
 let stockMenuRequest;
-let stockMenuValidUntil = 0;
 function generateStockMessageAndKeyboard() {
-    if (!stockMenuRequest || Date.now() >= stockMenuValidUntil) {
-        stockMenuValidUntil = Infinity;
-        stockMenuRequest = buildStockMenu().then(menu => {
-            stockMenuValidUntil = Date.now() + 3000;
-            return menu;
-        }).catch(error => {
-            stockMenuRequest = undefined;
-            throw error;
-        });
-    }
-    return stockMenuRequest;
+    // Share concurrent reads only. A subsequent refresh must see web reservations.
+    return stockMenuRequest ||= buildStockMenu().finally(() => { stockMenuRequest = undefined; });
 }
 async function buildStockMenu() {
     const products = await Product.aggregate([{ $sort: { name: 1, _id: 1 } }, { $limit: 51 }, { $project: PRODUCT_MENU_FIELDS }]);
@@ -1491,8 +1488,8 @@ async function generateProductDetailsMessageAndKeyboard(productId, page) {
     }
 }
 
-async function generateQuantityMessageAndKeyboard(productId, variantSlug, quantity, page) {
-    const { product, variant } = await findProductAndVariant(productId, variantSlug);
+async function generateQuantityMessageAndKeyboard(productId, variantSlug, quantity, page, selection) {
+    const { product, variant } = selection || await findProductAndVariant(productId, variantSlug);
     if (!product || !variant) {
         return { message: '❌ Produk atau varian tidak ditemukan.', keyboard: Markup.inlineKeyboard([Markup.button.callback('⬅️ Kembali', `list_products_${page}`)]) };
     }
@@ -1552,6 +1549,11 @@ async function generatePaymentMessageAndKeyboard(productId, variantSlug, quantit
     const { product, variant } = await findProductAndVariant(productId, variantSlug);
     if (!product || !variant) {
         return { message: '❌ Produk atau varian tidak ditemukan.', keyboard: Markup.inlineKeyboard([Markup.button.callback('⬅️ Kembali', `list_products_${page}`)]) };
+    }
+
+    if (!Number.isSafeInteger(quantity) || quantity < 1 || quantity > variant.stockCount) {
+        return { message: 'Stok berubah. Silakan pilih ulang jumlah pembelian.',
+            keyboard: Markup.inlineKeyboard([[Markup.button.callback('⬅️ Kembali', `list_products_${page}`)]]) };
     }
 
     let hargaPerPcs = variant.price;
@@ -1702,15 +1704,16 @@ bot.action(/^buy_qty_([^_]+)_(.*?)_(\d+)_page_(\d+)$/, async (ctx) => {
         const quantity = parseInt(ctx.match[3]);
         const page = parseInt(ctx.match[4]);
 
-        const { variant } = await findProductAndVariant(productId, variantSlug);
+        const selection = await findProductAndVariant(productId, variantSlug);
+        const { variant } = selection;
 
         if (!variant || variant.stockCount === 0) {
             await ctx.answerCbQuery('STOK KOSONG, SILAHKAN PILIH VARIANT LAIN', { show_alert: true });
             return;
         }
-        await ctx.answerCbQuery();
+        ctx.answerCbQuery().catch(() => {});
 
-        const { message, keyboard } = await generateQuantityMessageAndKeyboard(productId, variantSlug, quantity, page);
+        const { message, keyboard } = await generateQuantityMessageAndKeyboard(productId, variantSlug, quantity, page, selection);
 
         if (ctx.callbackQuery.message.photo) {
             await ctx.editMessageCaption(message, { parse_mode: 'Markdown', reply_markup: keyboard.reply_markup });
@@ -1722,46 +1725,24 @@ bot.action(/^buy_qty_([^_]+)_(.*?)_(\d+)_page_(\d+)$/, async (ctx) => {
     }
 });
 
-bot.action(/^qty_mod:([^:]+):(.+):(-?\d+):(\d+):(\d+)$/, async (ctx) => {
+bot.action(/^qty_mod:([^:]+):(.+):(-?\d+):(\d+):(\d+)$/, async ctx => {
     try {
-        const [, productId, variantSlug, changeAmountStr, currentQtyStr, pageStr] = ctx.match;
-        // ... (sisa isi fungsi ini sama persis seperti sebelumnya, tidak perlu diubah)
-        const changeAmount = parseInt(changeAmountStr, 10);
-        const currentQty = parseInt(currentQtyStr, 10);
-        const page = parseInt(pageStr, 10);
-
-        let newQty = currentQty + changeAmount;
-
-        const { variant } = await findProductAndVariant(productId, variantSlug);
-        if (!variant) {
-            return await ctx.answerCbQuery('❌ Varian produk tidak ditemukan.', { show_alert: true });
-        }
-
-        const maxStock = variant.stock.length;
-
-        if (newQty < 1) newQty = 1;
-        if (newQty > maxStock) {
-            await ctx.answerCbQuery(`⚠️ Stok tidak mencukupi. Sisa stok: ${maxStock}`, { show_alert: false });
-            newQty = maxStock;
-        }
-
-        if (newQty !== currentQty) {
-            await ctx.answerCbQuery();
-            const { message, keyboard } = await generateQuantityMessageAndKeyboard(productId, variantSlug, newQty, page);
-
-            try {
-                await ctx.editMessageCaption(message, { parse_mode: 'Markdown', reply_markup: keyboard.reply_markup });
-            } catch (e) {
-                if (!e.message.includes('message is not modified')) {
-                    console.error('Error updating quantity message:', e);
-                }
-            }
-        } else {
-            await ctx.answerCbQuery();
-        }
+        const [, productId, variantSlug, change, current, page] = ctx.match;
+        const selection = await findProductAndVariant(productId, variantSlug);
+        const maxStock = selection.variant?.stockCount || 0;
+        if (!maxStock) return ctx.answerCbQuery('Stok habis.', { show_alert: true }).catch(() => {});
+        const requested = Math.max(1, Number(current) + Number(change));
+        const quantity = Math.min(maxStock, requested);
+        ctx.answerCbQuery(requested > maxStock ? 'Sisa stok ' + maxStock : undefined).catch(() => {});
+        if (quantity === Number(current)) return;
+        const { message, keyboard } = await generateQuantityMessageAndKeyboard(
+            productId, variantSlug, quantity, Number(page), selection);
+        const options = { parse_mode: 'Markdown', reply_markup: keyboard.reply_markup };
+        if (ctx.callbackQuery.message.photo) await ctx.editMessageCaption(message, options);
+        else await ctx.editMessageText(message, options);
     } catch (error) {
-        console.error('Error in qty_mod buttons:', error);
-        await ctx.answerCbQuery('❌ Terjadi kesalahan saat mengubah jumlah.', { show_alert: true });
+        if (String(error.message).includes('message is not modified')) return;
+        await ctx.reply('Jumlah belum diperbarui. Buka kembali daftar produk.').catch(() => {});
     }
 });
 
@@ -1772,21 +1753,23 @@ bot.action(/^qty_set:([^:]+):(.+):(\d+):(\d+)$/, async (ctx) => {
         let newQty = parseInt(qtyStr, 10);
         const page = parseInt(pageStr, 10);
 
-        const { variant } = await findProductAndVariant(productId, variantSlug);
+        const selection = await findProductAndVariant(productId, variantSlug);
+        const { variant } = selection;
         if (!variant) {
             return await ctx.answerCbQuery('❌ Varian produk tidak ditemukan.', { show_alert: true });
         }
 
-        const maxStock = variant.stock.length;
+        const maxStock = variant.stockCount;
+        if (!maxStock) return ctx.answerCbQuery('Stok habis.', { show_alert: true }).catch(() => {});
         if (newQty < 1) newQty = 1;
         if (newQty > maxStock) {
             await ctx.answerCbQuery(`⚠️ Stok tidak mencukupi. Sisa stok: ${maxStock}`, { show_alert: true });
             newQty = maxStock;
         } else {
-            await ctx.answerCbQuery();
+            ctx.answerCbQuery().catch(() => {});
         }
 
-        const { message, keyboard } = await generateQuantityMessageAndKeyboard(productId, variantSlug, newQty, page);
+        const { message, keyboard } = await generateQuantityMessageAndKeyboard(productId, variantSlug, newQty, page, selection);
         try {
             if (ctx.callbackQuery.message.photo) {
                 await ctx.editMessageCaption(message, { parse_mode: 'Markdown', reply_markup: keyboard.reply_markup });
@@ -1811,16 +1794,18 @@ bot.action(/^qty_custom:([^:]+):(.+):(\d+)$/, async (ctx) => {
         const page = parseInt(pageStr, 10);
         const userId = ctx.from.id.toString();
 
-        const { variant } = await findProductAndVariant(productId, variantSlug);
+        const selection = await findProductAndVariant(productId, variantSlug);
+        const { variant } = selection;
         if (!variant) {
             return await ctx.answerCbQuery('❌ Varian produk tidak ditemukan.', { show_alert: true });
         }
-        const maxStock = variant.stock.length;
+        const maxStock = variant.stockCount;
+        if (!maxStock) return ctx.answerCbQuery('Stok habis.', { show_alert: true }).catch(() => {});
 
         // Simpan konteks agar handler teks tahu ini input jumlah custom
         userStates[userId] = { state: 'awaiting_custom_qty', productId, variantSlug, page, maxStock };
 
-        await ctx.answerCbQuery();
+        ctx.answerCbQuery().catch(() => {});
         await ctx.reply(`✍️ Ketik jumlah yang Anda inginkan (1 - ${maxStock}), lalu kirim.\n\nContoh: 15`);
     } catch (error) {
         console.error('Error in qty_custom button:', error);
@@ -1830,7 +1815,7 @@ bot.action(/^qty_custom:([^:]+):(.+):(\d+)$/, async (ctx) => {
 
 bot.action(/^proceed_payment:([^:]+):(.+):(\d+):(\d+)$/, async (ctx) => {
     try {
-        await ctx.answerCbQuery();
+        ctx.answerCbQuery().catch(() => {});
         const [, productId, variantSlug, quantityStr, pageStr] = ctx.match;
         const quantity = parseInt(quantityStr, 10);
         const page = parseInt(pageStr, 10);
@@ -1849,7 +1834,7 @@ bot.action(/^proceed_payment:([^:]+):(.+):(\d+):(\d+)$/, async (ctx) => {
 
 bot.action(/^back_to_qty_([^_]+)_(.*?)_(\d+)_page_(\d+)$/, async (ctx) => {
     try {
-        await ctx.answerCbQuery();
+        ctx.answerCbQuery().catch(() => {});
         const productId = ctx.match[1];
         const variantSlug = ctx.match[2];
         const quantity = parseInt(ctx.match[3]);
@@ -1892,13 +1877,32 @@ bot.action(/^(?:dana|qris|tokopay)_([^_]+)_(.*?)_(\d+)$/, async ctx => {
 });
 
 // ===== Pemenuhan order yang sudah dibayar (dipanggil oleh webhook QRIN) =====
+// A failed inventory/accounting write must roll back the PAID transition too.
+async function settleLegacy(orderId, paymentGateway) {
+    return mongoose.connection.transaction(async session => {
+        const order = await Order.findOneAndUpdate(
+            { orderId, status: 'PENDING', paymentGateway },
+            { $set: { status: 'PAID', paidAt: new Date() }, $unset: { expiresAt: '' } },
+            { new: true, session });
+        if (!order) return null;
+        const items = order.reservedItems || [];
+        if (!items.length || items.length !== order.quantity || new Set(items).size !== items.length) {
+            throw Error('Reservasi tidak konsisten untuk ' + orderId);
+        }
+        const result = await Product.updateOne({ id: order.productId, variants: { $elemMatch: {
+            slug: order.variantSlug, reserved_stock: { $all: items }, stock: { $nin: items }
+        } } }, {
+            $pull: { 'variants.$.reserved_stock': { $in: items } }, $inc: { __v: 1 },
+        }, { session });
+        if (result.modifiedCount !== 1) throw Error('Reservasi tidak cocok untuk ' + orderId);
+        await User.updateOne({ id: order.customerInfo.telegramUserId },
+            { $inc: { totalSpent: order.amount } }, { session });
+        return order;
+    });
+}
+
 async function fulfillQrinPaidOrder(orderId) {
-    // Kunci order: hanya proses jika masih PENDING (idempoten terhadap callback ganda).
-    const order = await Order.findOneAndUpdate(
-        { orderId: orderId, status: 'PENDING', paymentGateway: 'qrin' }, // hanya order QRIN
-        { $set: { status: 'PAID', paidAt: new Date() }, $unset: { expiresAt: "" } },
-        { new: true }
-    );
+    const order = await settleLegacy(orderId, 'qrin');
     if (!order) {
         // Bedakan: callback duplikat (order sudah PAID -> abaikan diam-diam) vs
         // pembayaran telat pada order yang sudah EXPIRED/CANCELLED (perlu cek manual).
@@ -1916,12 +1920,6 @@ async function fulfillQrinPaidOrder(orderId) {
             await bot.telegram.deleteMessage(sess.chatId, sess.qrPhotoMsgId).catch(() => {});
         }
     }
-
-    await Product.updateOne(
-        { id: order.productId, "variants.slug": order.variantSlug },
-        { $pull: { "variants.$.reserved_stock": { $in: order.reservedItems } } }
-    );
-    await User.updateOne({ id: order.customerInfo.telegramUserId }, { $inc: { totalSpent: order.amount } });
 
     // Kirim akun via helper tahan-banting (fallback teks biasa + lapor owner bila gagal).
     await deliverAccountsToCustomer(order, 'QRIS');
@@ -1958,7 +1956,8 @@ bot.action(/^(?:autogopay|pakasir)_([^_]+)_(.*?)_(\d+)$/, async (ctx) => {
     if (!agpReady) return ctx.answerCbQuery('Sistem pembayaran belum siap. Tunggu sebentar.').catch(() => {});
     if (!process.env.AUTOGOPAY_API_KEY) return ctx.answerCbQuery('Pembayaran belum dikonfigurasi. Hubungi admin.').catch(() => {});
     const buyerId = ctx.from.id.toString();
-    if (!Number.isSafeInteger(quantity) || quantity < 1 || quantity > 1000) {
+    const telegramCheckoutKey = checkout.checkoutKey(ctx);
+    if (!telegramCheckoutKey || !Number.isSafeInteger(quantity) || quantity < 1 || quantity > 1000) {
         return ctx.answerCbQuery('Jumlah tidak valid.').catch(() => {});
     }
     if (autogopayCreating.has(buyerId)) return ctx.answerCbQuery('QRIS sedang disiapkan.').catch(() => {});
@@ -1993,10 +1992,7 @@ bot.action(/^(?:autogopay|pakasir)_([^_]+)_(.*?)_(\d+)$/, async (ctx) => {
 
         // Ambil stok: dahulukan akun Gmail yang sudah lolos cek (produk lain: dari depan seperti biasa).
         reservedItems = gmailcheck.takeFromStock(variant, quantity, gmailPre.preferred);
-        if (reservedItems.length !== quantity || new Set(reservedItems).size !== quantity ||
-            reservedItems.some(item => variant.reserved_stock.includes(item))) throw new Error('Stok duplikat/tidak konsisten. Hubungi admin.');
-        variant.reserved_stock.push(...reservedItems);
-        await product.save({ session });
+        await checkout.reserve(Product, product, variant, reservedItems, quantity, session);
 
         let hargaPerPcs = variant.price;
         if (variant.bulk_pricing && quantity >= variant.bulk_pricing.min_quantity) {
@@ -2017,7 +2013,7 @@ bot.action(/^(?:autogopay|pakasir)_([^_]+)_(.*?)_(\d+)$/, async (ctx) => {
             status: "PENDING",
             inventoryState: 'HELD',
             reservationAudit: reservedItems.slice(),
-            activeBuyerKey: buyerId,
+            activeBuyerKey: buyerId, telegramCheckoutKey,
             productId, variantSlug, productName: product.name, variantName: variant.name, quantity, reservedItems,
             customerInfo: { telegramUserId: ctx.from.id.toString(), first_name: ctx.from.first_name },
             paymentGateway: "autogopay",
@@ -2175,6 +2171,9 @@ bot.action(/^(?:autogopay|pakasir)_([^_]+)_(.*?)_(\d+)$/, async (ctx) => {
         const stokHabis = error.message === 'Maaf, stok tidak mencukupi.';
         const merchantBusy = /Merchant masih|jeda pembuatan|Batas pembuatan/.test(error.message);
         if (workingMsg) await ctx.deleteMessage(workingMsg.message_id).catch(() => {});
+        if (!transactionCommitted && error.code === 11000) {
+            return ctx.reply('Pesanan sudah tercatat atau ada tagihan aktif. Cek invoice dan riwayat sebelum membayar.').catch(() => {});
+        }
         await ctx.reply(stokHabis
             ? '❌ Maaf, stok tidak mencukupi (baru saja habis dibeli). Silakan kurangi jumlah atau coba lagi nanti.'
             : merchantBusy ? 'QRIS sedang sibuk atau mencapai batas pembuatan. Coba lagi nanti.'
@@ -2226,12 +2225,7 @@ async function recordAlimSale(body) {
 }
 
 async function fulfillPakasirPaidOrder(orderId) {
-    // Idempoten: hanya proses order yang MASIH PENDING (aman thd polling + webhook + sweeper).
-    const order = await Order.findOneAndUpdate(
-        { orderId: orderId, status: 'PENDING', paymentGateway: 'pakasir' },
-        { $set: { status: 'PAID', paidAt: new Date() }, $unset: { expiresAt: "" } },
-        { new: true }
-    );
+    const order = await settleLegacy(orderId, 'pakasir');
     if (!order) {
         const existing = await Order.findOne({ orderId: orderId }).lean();
         if (existing && existing.status === 'PAID') return { ok: false, reason: 'already_paid' };
@@ -2250,12 +2244,6 @@ async function fulfillPakasirPaidOrder(orderId) {
         // sesi polling sudah tidak ada (mis. dibayar saat bot restart) -> hapus QR lewat id tersimpan
         await bot.telegram.deleteMessage(order.customerInfo.telegramUserId, order.qrMsgId).catch(() => {});
     }
-
-    await Product.updateOne(
-        { id: order.productId, "variants.slug": order.variantSlug },
-        { $pull: { "variants.$.reserved_stock": { $in: order.reservedItems } } }
-    );
-    await User.updateOne({ id: order.customerInfo.telegramUserId }, { $inc: { totalSpent: order.amount } });
 
     // Kirim akun via helper tahan-banting (fallback teks biasa + lapor owner bila gagal).
     await deliverAccountsToCustomer(order, 'QRIS');
@@ -2339,56 +2327,38 @@ async function expirePakasirOrder(orderId) {
     return true;
 }
 
-// Ambil `qty` akun baru dari depan stok (transaksi) untuk pembayaran telat.
-async function takeFreshItems(productId, variantSlug, qty) {
-    const session = await mongoose.startSession();
-    let picked = null;
-    try {
-        await session.withTransaction(async () => {
-            picked = null;
-            const product = await Product.findOne({ id: productId }).session(session);
-            const variant = product && product.variants.find((v) => v.slug === variantSlug);
-            if (!variant || !Array.isArray(variant.stock) || variant.stock.length < qty) return;
-            picked = variant.stock.slice(0, qty);
-            variant.stock.splice(0, qty);
+// Old credentials may already belong to a web buyer. Allocate only current
+// inventory and persist the replacement together with the PAID transition.
+async function settleLatePakasir(orderId) {
+    return mongoose.connection.transaction(async session => {
+        const order = await Order.findOneAndUpdate(
+            { orderId, paymentGateway: 'pakasir', status: { $in: ['EXPIRED', 'CANCELLED', 'FAILED'] } },
+            { $set: { status: 'PAID', paidAt: new Date(), latePaid: true, reservedItems: [] }, $unset: { expiresAt: '' } },
+            { new: true, session });
+        if (!order) return null;
+        const product = await Product.findOne({ id: order.productId }).session(session);
+        const variant = product?.variants.find(v => v.slug === order.variantSlug);
+        const qty = order.quantity;
+        if (Number.isSafeInteger(qty) && qty > 0 && variant?.stock.length >= qty) {
+            const items = variant.stock.splice(0, qty);
+            try { checkout.assertSelection(variant, items, qty); }
+            catch { return order; } // No product write. Owner receives a manual review below.
             await product.save({ session });
-        });
-        return picked;
-    } catch (e) {
-        console.error('[PAKASIR] takeFreshItems error:', e.message);
-        return null;
-    } finally {
-        session.endSession();
-    }
+            order.reservedItems = items;
+            await order.save({ session });
+            await User.updateOne({ id: order.customerInfo.telegramUserId },
+                { $inc: { totalSpent: order.amount } }, { session });
+        }
+        return order;
+    });
 }
 
 async function fulfillLatePakasirOrder(orderId) {
-    // Klaim atomik: hanya satu proses (polling/webhook/sweeper) yang menangani.
-    // reservedItems langsung dikosongkan saat klaim: akun lama mungkin sudah terjual ke orang
-    // lain, jadi /resend tidak boleh mengirimnya. Akun yang benar diisi lagi di bawah.
-    const order = await Order.findOneAndUpdate(
-        { orderId, paymentGateway: 'pakasir', status: { $in: ['EXPIRED', 'CANCELLED', 'FAILED'] } },
-        { $set: { status: 'PAID', paidAt: new Date(), latePaid: true, reservedItems: [] }, $unset: { expiresAt: '' } },
-        { new: false } // dokumen SEBELUM diubah -> masih berisi daftar akun lama
-    );
+    const order = await settleLatePakasir(orderId);
     if (!order) return { ok: false, reason: 'not_late' };
-    order.status = 'PAID';
-    order.latePaid = true;
-
-    const oldItems = Array.isArray(order.reservedItems) ? order.reservedItems.slice() : [];
-    const qty = order.quantity || oldItems.length || 1;
-    const buyer = order.customerInfo && order.customerInfo.telegramUserId;
-    let items = null;
-    // 1) Akun yang dulu direservasi masih ada di stok? -> ambil kembali persis akun itu.
-    if (oldItems.length > 0) {
-        const r = await Product.updateOne(
-            { id: order.productId, variants: { $elemMatch: { slug: order.variantSlug, stock: { $all: oldItems } } } },
-            { $pull: { 'variants.$.stock': { $in: oldItems } } }
-        ).catch(() => null);
-        if (r && r.modifiedCount === 1) items = oldItems;
-    }
-    // 2) Kalau sudah terjual ke orang lain -> ambil akun baru dari stok.
-    if (!items) items = await takeFreshItems(order.productId, order.variantSlug, qty);
+    const qty = order.quantity;
+    const buyer = order.customerInfo?.telegramUserId;
+    const items = order.reservedItems?.length ? order.reservedItems : null;
 
     const label = `${order.productName || '-'}${order.variantName ? ' - ' + order.variantName : ''}`;
     if (!items) {
@@ -2410,9 +2380,6 @@ async function fulfillLatePakasirOrder(orderId) {
         return { ok: false, reason: 'no_stock' };
     }
 
-    await Order.updateOne({ _id: order._id }, { $set: { reservedItems: items } });
-    order.reservedItems = items;
-    await User.updateOne({ id: buyer }, { $inc: { totalSpent: order.amount } }).catch(() => {});
     for (const id of ownerIdList()) {
         await bot.telegram.sendMessage(id,
             `💰 Pembayaran TELAT diterima untuk order ${orderId} (${label} x${qty}). Akun dikirim otomatis ke pembeli.`
@@ -2896,8 +2863,9 @@ bot.hears(/^[^\/]/, async (ctx) => {
             let qty = parseInt(String(ctx.message.text).replace(/\D/g, ''), 10);
 
             // Ambil stok terkini (mungkin berubah sejak tombol ditekan)
-            const { variant } = await findProductAndVariant(productId, variantSlug);
-            const maxStock = variant ? variant.stock.length : 0;
+            const selection = await findProductAndVariant(productId, variantSlug);
+            const { variant } = selection;
+            const maxStock = variant?.stockCount || 0;
 
             if (!variant || maxStock === 0) {
                 delete userStates[userId];
@@ -2911,7 +2879,7 @@ bot.hears(/^[^\/]/, async (ctx) => {
             }
 
             delete userStates[userId];
-            const { message, keyboard } = await generateQuantityMessageAndKeyboard(productId, variantSlug, qty, page);
+            const { message, keyboard } = await generateQuantityMessageAndKeyboard(productId, variantSlug, qty, page, selection);
             await ctx.reply(message, { parse_mode: 'Markdown', reply_markup: keyboard.reply_markup });
             return;
 

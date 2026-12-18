@@ -156,7 +156,11 @@ const updateGuard = require('./update_guard')({
     isOwner: ctx => ownerIdList().includes(String(ctx.from?.id)),
     onError: (error, ctx) => bot.handleError(error, ctx),
 });
+const renderPing = require('./render_ping')({
+    db: mongoose.connection, runner: botRunner, owners: ownerIdList,
+});
 const serviceMonitor = require('./service_monitor')({
+    pingStatus: renderPing.status,
     runner: botRunner, owners: ownerIdList, queue: updateGuard,
     databaseReady: () => agpReady && mongoose.connection.readyState === 1,
 });
@@ -190,6 +194,8 @@ bot.use(async (ctx, next) => {
         await ctx.reply('Sistem sedang memulihkan koneksi database. Coba lagi sebentar. Jika sudah membayar, simpan bukti dan jangan membuat pembayaran ulang.').catch(() => {});
     }
 });
+
+bot.command('keepalive', renderPing.handle);
 
 // /testiulang <ID order> — kirim ulang testimoni order tertentu ke channel (khusus owner).
 // Berguna untuk order yang testimoninya terlanjur tidak masuk sebelum antrean ada.
@@ -3616,6 +3622,7 @@ function schedule(job, firstDelay, interval) {
     setInterval(run, interval).unref();
 }
 databaseReady.then(() => {
+    renderPing.start();
     schedule(resumeBroadcast, 5000, 30000);
     schedule(runStorageMaintenance, 30000, MAINTENANCE_INTERVAL_HOURS * 3600000);
     schedule(sweepPakasirOrders, 20000, 120000);
@@ -3650,6 +3657,7 @@ let shuttingDown = false;
 function shutdown(signal, exitCode = 0) {
     if (shuttingDown) return;
     shuttingDown = true;
+    renderPing.stop();
     broadcasts.stop();
     console.warn(`[SHUTDOWN] signal=${signal} uptime=${Math.floor(process.uptime())}s rss=${Math.round(process.memoryUsage().rss / 1048576)}MB`);
     updateGuard.stop();

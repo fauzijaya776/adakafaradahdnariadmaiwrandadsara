@@ -12,7 +12,7 @@ function publicLinks(env) {
 
 // This owner-only diagnostic has its own single-flight slot so a full queue or
 // failed update storage cannot prevent the owner from checking service health.
-module.exports = function serviceMonitor({ runner, queue, owners, databaseReady, env = process.env }) {
+module.exports = function serviceMonitor({ runner, queue, owners, databaseReady, pingStatus, env = process.env }) {
     let failed = 0, limited = 0, busy = false;
     const last = new Map();
     function loginFailure(blocked = false) {
@@ -33,6 +33,7 @@ module.exports = function serviceMonitor({ runner, queue, owners, databaseReady,
             const lines = [
                 'Monitor bot • ' + String(env.RENDER_GIT_COMMIT || 'lokal').slice(0,7),
                 ...publicLinks(env),
+                ...(pingStatus ? [pingStatus()] : []),
                 'Telegram (' + (runner.mode || 'polling') + ') • ' + (runner.isHealthy() ? 'siap' : 'pemulihan'),
                 'Database • ' + (databaseReady() ? 'siap' : 'pemulihan'),
                 'Aktif ' + jobs.active + ' • antrean lokal ' + jobs.queued + ' • Telegram ' + (stats.backlog ?? '-'),

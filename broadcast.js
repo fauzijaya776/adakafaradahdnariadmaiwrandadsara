@@ -5,12 +5,12 @@ const { randomUUID } = require('node:crypto');
 async function sendOne(User, id, send, wait = delay) {
     try {
         try {
-            await send(id);
+            if (await send(id) === false) return 'skipped';
         } catch (error) {
             const retry = error.response?.parameters?.retry_after;
             if (error.response?.error_code !== 429 || !Number.isSafeInteger(retry) || retry < 1) throw error;
             await wait(retry * 1000);
-            await send(id);
+            if (await send(id) === false) return 'skipped';
         }
         return 'sent';
     } catch (error) {
@@ -29,16 +29,18 @@ async function sendOne(User, id, send, wait = delay) {
 
 // One durable job per bot. The high-water mark excludes new accounts. Read users
 // in pages so no long-lived Mongo cursor or large recipient array is required.
-function createJobs({ collection, User, key, send, report, wait = delay }) {
+function createJobs({ collection, User, key, send, report, wait = delay,
+    recipients = () => ({}), prepare, interval = 45, pageSize = 100 }) {
     let stopped = false, busy = false;
     const lease = () => new Date(Date.now() + 180000);
-    async function start(payload) {
-        const last = await User.findOne({}, '_id').sort({ _id: -1 }).lean();
+    async function start(payload, session) {
+        const last = await User.findOne({}, '_id', { session }).sort({ _id: -1 }).lean();
+        if (!last && session) return;
         if (!last) throw Error('Tidak ada pengguna.');
-        const job = { ...payload, _id:key, end:last._id, leaseUntil:new Date(0),
+        const job = { ...payload, _id:key, done:false, end:last._id, leaseUntil:new Date(0),
             result:{ sent:0, failed:0, inactive:0, uncertain:0 } };
         // Replacing only completed jobs preserves the prior progress on double submit.
-        await collection().replaceOne({ _id:key, done:true }, job, { upsert:true });
+        await collection().replaceOne({ _id:key, done:true }, job, { upsert:true, session });
     }
     async function run() {
         if (busy || stopped) return;
@@ -62,9 +64,9 @@ function createJobs({ collection, User, key, send, report, wait = delay }) {
                 filename:'promo.jpg' } : job.photo;
             let last = job.last;
             while (!stopped) {
-                const page = await User.find({ broadcastInactive:{ $ne:true },
-                    _id:{ $lte:job.end, ...(last ? { $gt:last } : {}) } }, 'id').sort({ _id:1 }).limit(100).lean();
-                if (!page.length) {
+                const page = await User.find({ ...recipients(), broadcastInactive:{ $ne:true },
+                    _id:{ $lte:job.end, ...(last ? { $gt:last } : {}) } }, 'id').sort({ _id:1 }).limit(pageSize).lean();
+                if (!page.length || (prepare && !await prepare(job))) {
                     const done = await collection().replaceOne(filter, { _id:key, done:true, result, finishedAt:new Date() });
                     if (done.matchedCount) await report(job,result);
                     return;
@@ -76,10 +78,11 @@ function createJobs({ collection, User, key, send, report, wait = delay }) {
                     await save({ last, sending:true, result });
                     const outcome = await sendOne(User,user.id,async id => {
                         const receipt = await send(id,job,photo);
+                        if (receipt === false) return false;
                         if (receipt?.photo?.length) photo = receipt.photo.at(-1).file_id;
                     },wait);
-                    result[outcome]++;
-                    await wait(45);
+                    result[outcome] = (result[outcome] || 0) + 1;
+                    await wait(interval);
                 }
             }
             await save({ result, sending:false, worker:null, leaseUntil:new Date(0) });

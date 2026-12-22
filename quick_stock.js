@@ -68,7 +68,7 @@ function markDuplicates(rows, stock) {
     }
 }
 
-function createService({ Product, Settings, mongoose, inspect = lookup }) {
+function createService({ Product, Settings, mongoose, enqueue, inspect = lookup }) {
     const settingsKey = { identifier: 'global-settings' };
     const choices = async (session = null) => catalog(await Product.find({}, 'name variants._id variants.name').session(session).lean());
     async function inventory(rows, session = null) {
@@ -127,6 +127,7 @@ function createService({ Product, Settings, mongoose, inspect = lookup }) {
             const variants = await choices(session);
             markDuplicates(candidates, await inventory(candidates, session));
             const result = { added: 0, skipped: [] };
+            const counts = new Map();
             for (const row of candidates) {
                 const dest = target(row.limit, variants, settings.quickStockRoutes || {});
                 if (!row.error && dest?.id !== row.target.id) row.error = 'Tujuan berubah; buat pratinjau baru';
@@ -135,6 +136,10 @@ function createService({ Product, Settings, mongoose, inspect = lookup }) {
                     { $push: { 'variants.$.stock': row.line } }, { session });
                 if (write.modifiedCount !== 1) throw Error('Varian berubah.');
                 result.added++;
+                counts.set(dest.id, (counts.get(dest.id) || 0) + 1);
+            }
+            if (enqueue) {
+                for (const [id, count] of counts) await enqueue(id, count, session);
             }
             await receipts.insertOne({ _id: batchId, result, createdAt: new Date() }, { session });
             return result;

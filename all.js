@@ -217,6 +217,10 @@ const GROUP_NOTIF_ID = process.env.GROUP_NOTIF_ID;
 // Ambil userStates dari modul admin dan inisialisasi sesi pembayaran
 const { userStates } = adminModule;
 const broadcastKey = 'bot:' + process.env.BOT_TOKEN.split(':')[0];
+const restock = require('./restock');
+const restocks = restock.createRestocks({
+    connection: mongoose.connection, key: broadcastKey, User, Product, telegram: bot.telegram,
+});
 const broadcastCollection = () => mongoose.connection.collection('fzi_broadcast_jobs');
 function broadcastSummary(r) {
     return `Broadcast selesai. Terkirim ${r.sent}, gagal ${r.failed}, tidak aktif ${r.inactive}, belum pasti ${r.uncertain}.`;
@@ -1141,6 +1145,8 @@ app.post('/dana-alim/reset', authMiddleware, async (req, res) => {
 // BAGIAN B: KODE TELEGRAM BOT (DARI bot.js)
 // =================================================================
 
+restock.attachSettings(bot, User);
+
 // Wajib join channel testimoni sebelum memakai bot (owner dikecualikan).
 // Bot harus ADMIN di channel. Atur lewat env FORCE_JOIN_CHANNEL (isi "off" untuk mematikan).
 const createForceJoin = require('./forcejoin');
@@ -1151,7 +1157,7 @@ createForceJoin({
 
 pembeliDo.attach(bot);
 
-adminModule(bot);
+adminModule(bot, restocks.enqueue);
 
 // === HELPER: escape karakter spesial Markdown (legacy) ===
 // FIX BUG: nama/username Telegram yang mengandung _ * ` [ ] membuat Telegram
@@ -1275,7 +1281,7 @@ async function generateStartMessageAndKeyboard(ctx) {
     // FIX BUG: OWNER_ID yang belum diset membuat .split() melempar TypeError.
     const ADMIN_IDS = (process.env.OWNER_ID || '').split(',').map(id => id.trim()).filter(Boolean);
     const isAdmin = ADMIN_IDS.includes(userId);
-    const keyboardLayout = [['🛒 List Produk', '🧾 Riwayat Transaksi'], ['📦 Cek Stok']];
+    const keyboardLayout = [['🛒 List Produk', '🧾 Riwayat Transaksi'], ['📦 Cek Stok', restock.menuLabel]];
     if (isAdmin) keyboardLayout.push(['⚙️ Admin Panel']);
 
     // Tombol INLINE di bawah teks /start (mirip tombol pada /stock).
@@ -1516,8 +1522,8 @@ async function generateQuantityMessageAndKeyboard(productId, variantSlug, quanti
     let message = `🛍️ *Konfirmasi Pesanan Anda*\n\n` +
                   `Berikut adalah rincian pesanan Anda:\n` +
                   `────────────✧\n` +
-                  `*– Produk: ${product.name}*\n` +
-                  `*– Varian: ${variant.name}*\n` +
+                  `*– Produk: ${escapeMd(product.name)}*\n` +
+                  `*– Varian: ${escapeMd(variant.name)}*\n` +
                   `*– Jumlah: ${quantity}*\n\n` +
                   (discountMessage ? `💵 *Harga Normal:* ~Rp ${hargaNormal.toLocaleString('id-ID')}~\n` : '') +
                   `💵 *Total Harga:* Rp ${totalHarga.toLocaleString('id-ID')}` +
@@ -1701,6 +1707,22 @@ bot.action(/^show_product_([^_]+)_page_(\d+)$/, async (ctx) => {
     } catch (error) {
         console.error('Error in show_product_details:', error);
     }
+});
+
+bot.action(/^rst:buy:([a-f0-9]{24})$/, async ctx => {
+    ctx.answerCbQuery().catch(() => {});
+    if (ctx.chat?.type !== 'private') return;
+    const item = await restock.snapshot(Product, ctx.match[1]);
+    if (!item) return ctx.reply('Stok sudah habis atau varian tidak tersedia. Silakan cek List Produk.');
+    if (!item.id || !item.slug || item.id.includes(':') || !Number.isFinite(item.price) ||
+        Buffer.byteLength(`proceed_payment:${item.id}:${item.slug}:${item.count}:1`) > 64) {
+        return ctx.reply('Varian ini belum bisa dipesan lewat tombol. Silakan cek https://fzistore.my.id');
+    }
+    const selection = { product: { id: item.id, name: item.name }, variant: {
+        name: item.variant, slug: item.slug, price: item.price, bulk_pricing: item.bulk_pricing, stockCount: item.count,
+    } };
+    const { message, keyboard } = await generateQuantityMessageAndKeyboard(item.id, item.slug, 1, 1, selection);
+    return ctx.reply(message, { parse_mode: 'Markdown', reply_markup: keyboard.reply_markup });
 });
 
 bot.action(/^buy_qty_([^_]+)_(.*?)_(\d+)_page_(\d+)$/, async (ctx) => {
@@ -2934,7 +2956,7 @@ bot.hears(/^[^\/]/, async (ctx) => {
 
         } else if (userState.state === 'awaiting_stock') {
             const stockToAdd = ctx.message.text.split('\n').filter(line => line.trim() !== '');
-            await adminModule.addStock(userState.productId, userState.variantSlug, stockToAdd, ctx);
+            await adminModule.addStock(userState.productId, userState.variantSlug, stockToAdd, ctx, restocks.enqueue);
             delete userStates[userId];
             
         } else if (userState.state === 'edit_product_name_desc') {
@@ -3623,6 +3645,7 @@ function schedule(job, firstDelay, interval) {
 }
 databaseReady.then(() => {
     renderPing.start();
+    schedule(restocks.run, 10000, 15000);
     schedule(resumeBroadcast, 5000, 30000);
     schedule(runStorageMaintenance, 30000, MAINTENANCE_INTERVAL_HOURS * 3600000);
     schedule(sweepPakasirOrders, 20000, 120000);
@@ -3658,6 +3681,7 @@ function shutdown(signal, exitCode = 0) {
     if (shuttingDown) return;
     shuttingDown = true;
     renderPing.stop();
+    restocks.stop();
     broadcasts.stop();
     console.warn(`[SHUTDOWN] signal=${signal} uptime=${Math.floor(process.uptime())}s rss=${Math.round(process.memoryUsage().rss / 1048576)}MB`);
     updateGuard.stop();

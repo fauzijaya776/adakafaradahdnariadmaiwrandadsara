@@ -27,49 +27,33 @@ const adminMiddleware = (ctx, next) => {
 
 // --- FUNGSI-FUNGSI DIBAWAH INI SUDAH DIREVISI MENGGUNAKAN MONGOOSE ---
 
-async function addStock(productId, variantSlug, stockToAdd, ctx) {
+async function addStock(productId, variantSlug, stockToAdd, ctx, enqueue) {
+  const items = stockToAdd.map(line => line.trim()).filter(Boolean);
+  if (!items.length) return ctx.reply('❌ Tidak ada stok yang valid untuk ditambahkan.');
+  let result;
   try {
-    const newStockItems = stockToAdd.filter(line => line.trim() !== '');
-    if (newStockItems.length === 0) return ctx.reply('❌ Tidak ada stok yang valid untuk ditambahkan.');
-
-    // REVISI: Menggunakan Mongoose untuk menambahkan stok
-    const result = await Product.updateOne(
-      {
-        id: productId, "variants.slug": variantSlug
-      },
-      {
-        $push: {
-          "variants.$.stock": {
-            $each: newStockItems
-          }
-        }
-      }
-    );
-
-    if (result.matchedCount === 0) {
-      return ctx.reply('❌ Gagal: Produk atau varian tidak ditemukan.');
-    }
-
-    // Ambil data terbaru untuk pesan balasan
-    const updatedProduct = await Product.findOne({
-      id: productId
-    }).lean();
-    const updatedVariant = updatedProduct.variants.find(v => v.slug === variantSlug);
-
-    ctx.reply(
-      `✅ Berhasil menambahkan ${newStockItems.length} stok untuk *${updatedProduct.name}* - *${updatedVariant.name}*.\nTotal stok sekarang: ${updatedVariant.stock.length}`,
-      {
-        parse_mode: 'Markdown',
-        reply_markup: Markup.inlineKeyboard([
-          Markup.button.callback('⬅️ Kembali Ke Menu', 'admin_menu')
-        ]).reply_markup
-      }
-    );
-
+    result = await mongoose.connection.transaction(async session => {
+      const product = await Product.findOne({ id: productId, 'variants.slug': variantSlug },
+        { name: 1, 'variants.$': 1 }).session(session).lean();
+      const variant = product?.variants[0];
+      if (!variant) return '❌ Produk atau varian tidak ditemukan.';
+      const existing = new Set([...(variant.stock || []), ...(variant.reserved_stock || [])].map(line => line.trim()));
+      const fresh = [...new Set(items)].filter(line => !existing.has(line));
+      if (!fresh.length) return 'Tidak ada stok baru. Semua baris sudah ada atau sedang dipesan.';
+      const write = await Product.updateOne({ _id: product._id, 'variants._id': variant._id },
+        { $push: { 'variants.$.stock': { $each: fresh } } }, { session });
+      if (write.modifiedCount !== 1) throw Error('Varian berubah');
+      await enqueue(variant._id, fresh.length, session);
+      const skipped = items.length - fresh.length;
+      return '✅ Berhasil menambahkan ' + fresh.length + ' stok untuk ' + product.name + ' - ' + variant.name +
+        '\nTotal stok sekarang: ' + ((variant.stock?.length || 0) + fresh.length) +
+        (skipped ? '\nDuplikat dilewati: ' + skipped : '');
+    });
   } catch (error) {
-    console.error('Error adding stock:', error);
-    ctx.reply(`❌ Gagal menambahkan stok. \nPesan Error: ${error.message}`);
+    console.error('Error adding stock:', error.name);
+    return ctx.reply('❌ Penambahan stok belum terkonfirmasi. Periksa stok sebelum mencoba lagi.');
   }
+  return ctx.reply(result, Markup.inlineKeyboard([Markup.button.callback('⬅️ Kembali Ke Menu', 'admin_menu')]));
 }
 
 async function deleteProduct(productId) {
@@ -985,8 +969,8 @@ async function viewStock(productId, variantSlug, ctx) {
   }
 }
 
-module.exports = (bot) => {
-  require('./quick_stock_menu')(bot, { Product, Settings, mongoose, userStates, adminMiddleware, getAdminMenuMessageAndKeyboard });
+module.exports = (bot, enqueue) => {
+  require('./quick_stock_menu')(bot, { Product, Settings, mongoose, enqueue, userStates, adminMiddleware, getAdminMenuMessageAndKeyboard });
   bot.command('admin', adminMiddleware, async (ctx) => {
     const {
       message, keyboard

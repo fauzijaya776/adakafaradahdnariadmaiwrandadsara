@@ -9,11 +9,12 @@ function harness() {
     const initial = { products: [{ _id: 'p', name: 'DigitalOcean', variants: [
         { _id: 'v3', name: '3 Droplet', stock: [], reserved_stock: [] },
         { _id: 'v10', name: '10 Droplet', stock: [], reserved_stock: [] },
-    ] }], routes: {}, receipts: {} };
+    ] }], routes: {}, receipts: {}, notices: [] };
     let state = initial, chain = Promise.resolve(), failAt = '', writes = 0;
     const limits = new Map();
     const query = fn => ({ session() { return this; }, lean: async () => fn() });
     const service = createService({
+        enqueue: async (id, n, session) => { assert.ok(session); state.notices.push([id,n]); },
         mongoose: { connection: {
             transaction(work) {
                 const task = chain.then(async () => {
@@ -114,4 +115,14 @@ test('changed limit is skipped; failure halfway rolls back stock and the receipt
     assert.deepEqual(h.state.products[0].variants.map(v=>v.stock.length),[0,0]);
     assert.equal(h.state.receipts.retry,undefined);
     h.failAt = ''; assert.equal((await h.service.save('retry',rows)).added,2);
+});
+
+test('restocks group accepted accounts by destination and ignore repeated receipts', async () => {
+    const h = harness();
+    h.limits.set(token(3),10);
+    const rows = await h.service.preview([line(1),line(2),line(1),line(3)].join('\n'));
+    assert.deepEqual(h.state.notices, []);
+    await h.service.save('batch',rows);
+    await h.service.save('batch',rows);
+    assert.deepEqual(h.state.notices, [['v3',2],['v10',1]]);
 });

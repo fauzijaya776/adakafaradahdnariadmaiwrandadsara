@@ -39,6 +39,7 @@ const UserSchema = new mongoose.Schema({
     // Kapan owner menandai user ini "sudah dihubungi" soal pindah bot (menu Pembeli DO).
     movedNotifiedAt: Date,
     broadcastInactive: Boolean,
+    restockMuteUntil: Date,
     balance: { type: Number, default: 0 },
     totalSpent: { type: Number, default: 0 }
 });

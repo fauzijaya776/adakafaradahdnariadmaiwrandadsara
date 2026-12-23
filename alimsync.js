@@ -34,9 +34,16 @@ const BOT_COLLECTION = 'orders';
 const WEB_PAID = ['PAID', 'NEEDS_ACTION']; // NEEDS_ACTION = dibayar telat tapi stok habis (uang tetap masuk)
 const BOT_PAID = ['PAID'];
 const PROJECTION = {
-    orderId: 1, status: 1, amount: 1, paidAt: 1, createdAt: 1, paymentGateway: 1,
+    orderId: 1, status: 1, amount: 1, paidAt: 1, createdAt: 1, paymentGateway: 1, gateway: 1, agpKeyId: 1,
     pakasirTxnId: 1, txnId: 1, 'paymentDetails.txn_id': 1,
 };
+
+// Sama dengan filter feed Alim. Adanya field (termasuk null) menandai
+// pesanan web yang tidak boleh ditagihkan ke FZI.
+const sharedWeb = { agpKeyId: { $exists: false } };
+function independentWeb(doc) {
+    return sourceOf(doc.orderId) === 'web' && Object.prototype.hasOwnProperty.call(doc, 'agpKeyId');
+}
 
 const FEED_URL = String(process.env.ALIM_FEED_URL || 'https://alimcloud.id/api/alim/paid').trim();
 
@@ -94,7 +101,7 @@ async function fetchFeed({ days = '', id = '' }) {
     }
     const list = res.data && Array.isArray(res.data.orders) ? res.data.orders : null;
     if (!list) throw new Error('feed website Alim: format jawaban tidak dikenal');
-    return list.map((o) => ({
+    return list.filter(o => !independentWeb(o) && (!id || o.orderId === id)).map((o) => ({
         orderId: String(o.orderId), pakasirTxnId: o.txnId || null, status: o.status, amount: o.amount,
         paidAt: o.paidAt ? new Date(o.paidAt) : null, createdAt: o.createdAt ? new Date(o.createdAt) : null,
         paymentGateway: o.gateway || null,
@@ -108,7 +115,7 @@ async function listPaidAlimOrders(since) {
     const when = { $or: [{ paidAt: { $gte: since } }, { createdAt: { $gte: since } }] };
     const [web, tele] = await Promise.all([
         db.collection(WEB_COLLECTION)
-            .find({ orderId: { $regex: '^WEBALIM-' }, status: { $in: WEB_PAID }, ...when })
+            .find({ ...sharedWeb, orderId: { $regex: '^WEBALIM-' }, status: { $in: WEB_PAID }, ...when })
             .project(PROJECTION).sort({ createdAt: -1 }).limit(1000).toArray(),
         db.collection(BOT_COLLECTION)
             .find({ orderId: { $regex: '^ALIM-' }, status: { $in: BOT_PAID }, ...when })
@@ -122,7 +129,7 @@ async function findAlimOrder(id) {
     if (source() === 'feed') return (await fetchFeed({ id }))[0] || null;
     const db = await alimDb();
     const coll = sourceOf(id) === 'web' ? WEB_COLLECTION : BOT_COLLECTION;
-    return db.collection(coll).findOne({ orderId: id }, { projection: PROJECTION });
+    return db.collection(coll).findOne({ orderId: id, ...(coll === WEB_COLLECTION ? sharedWeb : {}) }, { projection: PROJECTION });
 }
 
 function txnOf(doc) {
@@ -167,7 +174,7 @@ async function upsertAlimSale({ orderId, txnId, amount, completedAt, via }) {
 //   * website Alim melaporkan gateway "autogopay" (ID tanpa awalan) di feed.
 // Order seperti ini diverifikasi ke AutoGoPay, bukan ke Pakasir.
 function isAutoGoPay(doc, txnId) {
-    return String(txnId || '').startsWith('agp:') || String(doc.paymentGateway || '').toLowerCase() === 'autogopay';
+    return String(txnId || '').startsWith('agp:') || String(doc.paymentGateway || doc.gateway || '').toLowerCase() === 'autogopay';
 }
 
 async function verifyAutoGoPay(doc, orderId, txnId) {
@@ -197,6 +204,7 @@ async function verifyAutoGoPay(doc, orderId, txnId) {
 // Cek satu order ke gateway pembayarnya (Pakasir / AutoGoPay) lalu catat bila benar-benar lunas.
 // status: recorded | already | no_txn | check_failed | pending | rejected
 async function verifyAndRecord(doc) {
+    if (independentWeb(doc)) return { status: 'rejected', reason: 'pembayaran mandiri Alim' };
     const orderId = String(doc.orderId);
     const txnId = txnOf(doc);
     if (!txnId) return { status: 'no_txn', reason: 'tidak ada ID transaksi di database Alim' };
@@ -239,7 +247,7 @@ async function runSync() {
 
     const since = new Date(Date.now() - SYNC_DAYS * 24 * 60 * 60 * 1000);
     const candidates = (await listPaidAlimOrders(since))
-        .filter((d) => /^(ALIM|WEBALIM)-/.test(String(d.orderId || '')));
+        .filter((d) => !independentWeb(d) && /^(ALIM|WEBALIM)-/.test(String(d.orderId || '')));
     const ids = candidates.map((d) => String(d.orderId));
     const have = new Set(ids.length
         ? (await AlimSale.find({ orderId: { $in: ids } }, { orderId: 1 }).lean()).map((d) => d.orderId)
@@ -325,7 +333,7 @@ async function syncAlimOrder(rawId) {
     if (!/^(WEBALIM|ALIM)-[A-Z0-9-]+$/.test(id)) return { enabled: true, found: false, orderId: id };
     try {
         const doc = await findAlimOrder(id);
-        if (!doc) return { enabled: true, found: false, orderId: id };
+        if (!doc || doc.orderId !== id || independentWeb(doc)) return { enabled: true, found: false, orderId: id };
         // Dicek ke Pakasir walau status di database Alim belum PAID (bisa jadi bayar telat).
         const r = await verifyAndRecord(doc);
         return { enabled: true, found: true, orderId: id, alimStatus: doc.status, ...r };
@@ -333,6 +341,27 @@ async function syncAlimOrder(rawId) {
         console.error('[DANA ALIM SYNC] lacak gagal:', e.message);
         return { enabled: true, found: false, orderId: id, error: e.message };
     }
+}
+
+// Webhook Pakasir tidak boleh mengubah transaksi web mandiri menjadi tagihan FZI.
+// Hanya bukti lunas dengan ID pesanan yang sama dari Pakasir yang diterima.
+async function recordWebPakasir(body) {
+    const orderId = String(body.order_id);
+    const txnId = String(body.txn_id || '').trim();
+    if (!txnId || txnId.startsWith('agp:') || independentWeb({ ...body, orderId })) {
+        return { recorded: false, reason: 'bukan transaksi Pakasir teridentifikasi' };
+    }
+    const detail = await pakasir.checkPaymentStatus(txnId);
+    if (!detail || !detail.order_id || !detail.status || String(detail.status).toLowerCase() === 'pending') {
+        return { recorded: false, retry: true, reason: 'menunggu verifikasi Pakasir' };
+    }
+    const amount = Number(detail.amount);
+    if (detail.order_id !== orderId || (detail.txn_id && String(detail.txn_id) !== txnId) ||
+        String(detail.is_sandbox).toLowerCase() === 'true' || String(detail.status).toLowerCase() !== 'completed' ||
+        !Number.isFinite(amount) || amount <= 0) {
+        return { recorded: false, reason: 'detail Pakasir tidak cocok' };
+    }
+    return upsertAlimSale({ orderId, txnId, amount, completedAt: detail.completed_at || body.completed_at, via: 'webhook' });
 }
 
 // ---------------- pemantau webhook Pakasir (untuk diagnosa di halaman Dana Alim) ----------------
@@ -363,6 +392,7 @@ async function alimSyncStatus() {
 }
 
 module.exports = {
+    recordWebPakasir,
     verifyAndRecord, // dipakai tes
     parsePaidAt,
     isEnabled,

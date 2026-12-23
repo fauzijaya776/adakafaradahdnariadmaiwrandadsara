@@ -2224,6 +2224,7 @@ bot.action(/^(?:autogopay|pakasir)_([^_]+)_(.*?)_(\d+)$/, async (ctx) => {
 // ===== Catatan dana tokotelealim (order ALIM- yang masuk ke akun Pakasir bersama) =====
 // Idempoten: orderId unik, jadi webhook yang dikirim ulang tidak menghitung dobel.
 async function recordAlimSale(body) {
+    if (String(body.order_id).startsWith('WEBALIM-')) return alimSync.recordWebPakasir(body);
     const orderId = String(body.order_id);
     const txnId = body.txn_id ? String(body.txn_id) : null;
     let amount = Number(body.amount) || 0;
@@ -2667,6 +2668,7 @@ app.post(['/callback', '/qrin/callback', '/pakasir/callback'], async (req, res) 
                 const isSandbox = body.is_sandbox === true || String(body.is_sandbox).toLowerCase() === 'true';
                 if (status === 'completed' && !isSandbox) {
                     const r = await recordAlimSale(body);
+                    if (r.retry) return res.status(503).json({ success: false, message: 'verify later' });
                     console.log(`[DANA ALIM] order ${orderId}: ${r.recorded ? 'dicatat Rp ' + r.amount : 'tidak dicatat (' + r.reason + ')'}`);
                 } else {
                     console.log(`[PAKASIR CALLBACK] order ${orderId} milik tokotelealim (status=${status}${isSandbox ? ', sandbox' : ''}) — tidak dicatat.`);

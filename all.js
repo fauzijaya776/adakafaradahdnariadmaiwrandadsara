@@ -1293,6 +1293,7 @@ async function generateStartMessageAndKeyboard(ctx) {
             Markup.button.callback('📦 Cek Stok', 'show_stock'),
         ],
         [Markup.button.callback('🧾 Riwayat Transaksi', 'show_history')],
+        [Markup.button.url('🌐 Website FZIStore', 'https://fzistore.my.id/')],
         [Markup.button.url('📝 Pesan Manual (PO)', PO_WA_URL)],
     ];
     if (isAdmin) inlineRows.push([Markup.button.callback('⚙️ Admin Panel', 'open_admin')]);
@@ -1607,6 +1608,8 @@ async function generatePaymentMessageAndKeyboard(productId, variantSlug, quantit
 
     return { message, keyboard: Markup.inlineKeyboard(keyboardRows) };
 }
+
+require('./oxa_web')(bot, mongoose.connection, ownerIdList);
 
 bot.start(async (ctx) => {
     try {
